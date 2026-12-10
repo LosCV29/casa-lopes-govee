@@ -1,0 +1,24 @@
+{
+    "config": {
+        "step": {
+            "confirm": {
+                "description": "Czy chcesz rozpocz\u0105\u0107 konfiguracj\u0119?"
+            }
+        }
+    },
+    "entity": {
+        "light": {
+            "govee_light": {
+                "state_attributes": {
+                    "effect": {
+                        "state": {
+                            "dusk": "Zmierzch",
+                            "sunrise": "Wsch\u00f3d s\u0142o\u0144ca",
+                            "sunset": "Zach\u00f3d s\u0142o\u0144ca"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

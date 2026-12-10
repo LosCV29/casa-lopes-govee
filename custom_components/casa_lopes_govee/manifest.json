@@ -1,0 +1,12 @@
+{
+  "domain": "casa_lopes_govee",
+  "name": "Casa Lopes Govee",
+  "codeowners": ["@LosCV29"],
+  "config_flow": true,
+  "dependencies": ["network"],
+  "documentation": "https://github.com/LosCV29/casa-lopes-govee",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/LosCV29/casa-lopes-govee/issues",
+  "requirements": ["govee-local-api==3.3.1"],
+  "version": "0.1.0"
+}

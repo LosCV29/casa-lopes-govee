@@ -1,0 +1,11 @@
+Casa Lopes Govee
+
+This integration is derived from the `govee_light_local` integration that ships
+with Home Assistant Core (https://github.com/home-assistant/core), copied from
+release 2026.12.1. Home Assistant Core is licensed under the Apache License,
+Version 2.0. The original integration's code owner is @Galorhallen, who also
+maintains the `govee-local-api` library this integration depends on
+(https://github.com/Galorhallen/govee-local-api).
+
+Changes made in this repository are listed in the git history. The first commit
+changes only the integration domain and display name.
