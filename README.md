@@ -12,16 +12,34 @@ house can run on one local integration.
 
 | Version | What it does |
 | --- | --- |
-| 0.1.0 | Baseline. Same behavior as the built-in integration: on/off, brightness, color, color temperature, and scenes as light effects. Only the domain and name differ. Not yet installed or tested as a custom integration. |
+| 0.1.0 | Baseline. Same behavior as the built-in integration: on/off, brightness, color, color temperature, and scenes as light effects. Only the domain and name differ. |
+| 0.2.0 | Adds transitions, per-light default transition times, and diagnostic sensors. See below. |
+
+## What it adds over the built-in integration
+
+- **Transitions.** `light.turn_on` and `light.turn_off` accept `transition`. The
+  LAN API has no fade command, so the integration sends brightness steps, never
+  closer than 0.3 s apart. A fade looks stepped, not smooth.
+- **Brightness is remembered across a fade-out.** A fade-out ends at 1% before
+  switching off. The next plain turn-on goes back to the earlier brightness.
+  This memory is lost when Home Assistant restarts.
+- **On transition time / Off transition time** (number entities, per light):
+  the transition used when a call gives none. Stored by Home Assistant.
+- **Wi-Fi firmware, Bluetooth firmware, IP address** (diagnostic sensors, per
+  light), read from the light's discovery reply.
 
 ## Planned
 
-- Music mode select, sent through the LAN passthrough command (`ptReal`).
-- More scenes and segment colors, per model.
-- On and off transitions, done in software by stepping brightness. The LAN API
-  has no fade command.
 - Power-on behavior and level, if the command the Govee app sends can be captured.
-- Firmware version sensor, read from the discovery reply.
+- Segment colors for models that have segments.
+
+## Testing
+
+`tests/check_light_logic.py` runs the light's transition logic against real
+Home Assistant classes with a fake device (nothing is sent on the network).
+Run it with a Python that has Home Assistant installed:
+
+    python tests/check_light_logic.py custom_components
 
 ## Known limits
 

@@ -25,3 +25,20 @@ REBIND_INTERVAL = timedelta(minutes=5)
 # socket is still bound and the next setup fails with EADDRINUSE.
 CLEANUP_TIMEOUT = 2
 CLEANUP_WAIT_TIMEOUT = 3
+
+# Fields of the LAN scan reply kept per device (the library discards them).
+SCAN_KEY_WIFI_FIRMWARE = "wifiVersionSoft"
+SCAN_KEY_WIFI_HARDWARE = "wifiVersionHard"
+SCAN_KEY_BLE_FIRMWARE = "bleVersionSoft"
+SCAN_KEY_BLE_HARDWARE = "bleVersionHard"
+SCAN_INFO_KEYS = (
+    SCAN_KEY_WIFI_FIRMWARE,
+    SCAN_KEY_WIFI_HARDWARE,
+    SCAN_KEY_BLE_FIRMWARE,
+    SCAN_KEY_BLE_HARDWARE,
+)
+
+# Default transition times, in seconds, used when a service call gives none.
+TRANSITION_ON = "on"
+TRANSITION_OFF = "off"
+MAX_TRANSITION_SECONDS = 60

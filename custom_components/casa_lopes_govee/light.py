@@ -1,5 +1,6 @@
-"""Govee light local."""
+"""Casa Lopes Govee light."""
 
+import asyncio
 import logging
 from typing import Any, override
 
@@ -10,19 +11,21 @@ from homeassistant.components.light import (
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_EFFECT,
     ATTR_RGB_COLOR,
+    ATTR_TRANSITION,
     ColorMode,
     LightEntity,
     LightEntityFeature,
     filter_supported_color_modes,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import DEVICE_TIMEOUT, DOMAIN, MANUFACTURER
+from .const import DEVICE_TIMEOUT, TRANSITION_OFF, TRANSITION_ON
 from .coordinator import GoveeLocalApiCoordinator, GoveeLocalConfigEntry
+from .entity import govee_device_info
+from .fade import MIN_BRIGHTNESS_PCT, ha_to_pct, plan_fade
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,16 +41,15 @@ async def async_setup_entry(
 
     coordinator = config_entry.runtime_data
 
-    def discovery_callback(device: GoveeDevice, is_new: bool) -> bool:
-        if is_new:
-            async_add_entities([GoveeLight(coordinator, device)])
-        return True
+    @callback
+    def add_device(device: GoveeDevice) -> None:
+        async_add_entities([GoveeLight(coordinator, device)])
 
     async_add_entities(
         GoveeLight(coordinator, device) for device in coordinator.devices
     )
 
-    coordinator.set_discovery_callback(discovery_callback)
+    coordinator.async_add_discovery_listener(add_device)
 
 
 class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
@@ -69,6 +71,12 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         ]
         | None
     ) = None
+    _supports_brightness: bool = False
+    # Running software fade, and the brightness a fade-in is heading for.
+    _fade_task: asyncio.Task[None] | None = None
+    _fade_end_pct: int | None = None
+    # Brightness to go back to after a fade-out left the light at minimum.
+    _resume_brightness_pct: int | None = None
 
     def __init__(
         self,
@@ -93,29 +101,25 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
                 self._attr_min_color_temp_kelvin = device.temperature_range.min_kelvin
             if GoveeLightFeatures.BRIGHTNESS & capabilities.features:
                 color_modes.add(ColorMode.BRIGHTNESS)
+                self._supports_brightness = True
 
             if (
                 GoveeLightFeatures.SCENES & capabilities.features
                 and capabilities.scenes
             ):
-                self._attr_supported_features = LightEntityFeature.EFFECT
+                self._attr_supported_features |= LightEntityFeature.EFFECT
                 self._attr_effect_list = [_NONE_SCENE, *capabilities.scenes.keys()]
+
+        if self._supports_brightness:
+            # The LAN API has no fade, so transitions are stepped by this entity.
+            self._attr_supported_features |= LightEntityFeature.TRANSITION
 
         self._attr_supported_color_modes = filter_supported_color_modes(color_modes)
         if len(self._attr_supported_color_modes) == 1:
             # If the light supports only a single color mode, set it now
             self._fixed_color_mode = next(iter(self._attr_supported_color_modes))
 
-        self._attr_device_info = DeviceInfo(
-            identifiers={
-                # Serial numbers are unique identifiers within a specific domain
-                (DOMAIN, device.fingerprint)
-            },
-            name=device.sku,
-            manufacturer=MANUFACTURER,
-            model_id=device.sku,
-            serial_number=device.fingerprint,
-        )
+        self._attr_device_info = govee_device_info(coordinator, device)
 
     @property
     @override
@@ -175,9 +179,34 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
     @override
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the device on."""
+        interrupted_target = self._cancel_fade()
+        was_on = self.is_on
+
+        target_pct: int | None = None
         if ATTR_BRIGHTNESS in kwargs:
-            brightness: int = int((float(kwargs[ATTR_BRIGHTNESS]) / 255.0) * 100.0)
-            await self.coordinator.set_brightness(self._device, brightness)
+            target_pct = ha_to_pct(float(kwargs[ATTR_BRIGHTNESS]))
+        elif interrupted_target is not None:
+            # A fade-in was still running; finish at the level it was heading for.
+            target_pct = interrupted_target
+        elif not was_on and self._resume_brightness_pct is not None:
+            # A fade-out left the light at minimum; go back to where it was.
+            target_pct = self._resume_brightness_pct
+
+        fade_plan: list[tuple[float, int]] = []
+        transition = self._transition_seconds(kwargs, TRANSITION_ON)
+        if transition > 0 and self._supports_brightness:
+            start_pct = self._device.brightness if was_on else MIN_BRIGHTNESS_PCT
+            end_pct = target_pct
+            if end_pct is None and self._device.brightness > MIN_BRIGHTNESS_PCT:
+                end_pct = self._device.brightness
+            if end_pct is not None:
+                fade_plan = plan_fade(start_pct, end_pct, transition)
+                if fade_plan and not was_on:
+                    # Start dark, so the light does not flash at its old level.
+                    await self.coordinator.set_brightness(self._device, start_pct)
+
+        if not fade_plan and target_pct is not None:
+            await self.coordinator.set_brightness(self._device, target_pct)
 
         if ATTR_RGB_COLOR in kwargs:
             self._attr_color_mode = ColorMode.RGB
@@ -205,13 +234,82 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         if not self.is_on or not kwargs:
             await self.coordinator.turn_on(self._device)
 
+        self._resume_brightness_pct = None
+        if fade_plan:
+            self._start_fade(fade_plan, then_off=False)
+
         self.async_write_ha_state()
 
     @override
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the device off."""
+        interrupted_target = self._cancel_fade()
+        transition = self._transition_seconds(kwargs, TRANSITION_OFF)
+        current_pct = self._device.brightness
+
+        if self._resume_brightness_pct is None:
+            if interrupted_target is not None:
+                # Turned off in the middle of a fade-in: remember where it was going.
+                self._resume_brightness_pct = interrupted_target
+            elif (
+                transition > 0
+                and self._supports_brightness
+                and self.is_on
+                and current_pct > MIN_BRIGHTNESS_PCT
+            ):
+                self._resume_brightness_pct = current_pct
+
+        if (
+            transition > 0
+            and self._supports_brightness
+            and self.is_on
+            and current_pct > MIN_BRIGHTNESS_PCT
+        ):
+            self._start_fade(
+                plan_fade(current_pct, MIN_BRIGHTNESS_PCT, transition), then_off=True
+            )
+            return
+
         await self.coordinator.turn_off(self._device)
         self.async_write_ha_state()
+
+    def _transition_seconds(self, kwargs: dict[str, Any], direction: str) -> float:
+        """Return the transition for a call: its own, or the device default."""
+        if ATTR_TRANSITION in kwargs:
+            return max(0.0, float(kwargs[ATTR_TRANSITION]))
+        return self.coordinator.default_transition(self._device, direction)
+
+    def _cancel_fade(self) -> int | None:
+        """Stop a running fade and return the level a fade-in was heading for."""
+        task, self._fade_task = self._fade_task, None
+        end_pct, self._fade_end_pct = self._fade_end_pct, None
+        if task is None or task.done():
+            return None
+        task.cancel()
+        return end_pct
+
+    def _start_fade(self, plan: list[tuple[float, int]], *, then_off: bool) -> None:
+        """Run a planned fade in the background."""
+        self._fade_end_pct = None if then_off or not plan else plan[-1][1]
+        self._fade_task = self.coordinator.config_entry.async_create_background_task(
+            self.hass,
+            self._async_run_fade(plan, then_off),
+            name=f"Casa Lopes Govee fade {self._device.fingerprint}",
+        )
+
+    async def _async_run_fade(
+        self, plan: list[tuple[float, int]], then_off: bool
+    ) -> None:
+        """Send the brightness steps of a fade, then switch off if asked."""
+        for delay, brightness_pct in plan:
+            await asyncio.sleep(delay)
+            await self.coordinator.set_brightness(self._device, brightness_pct)
+            self.async_write_ha_state()
+        if then_off:
+            await self.coordinator.turn_off(self._device)
+            self.async_write_ha_state()
+        self._fade_task = None
+        self._fade_end_pct = None
 
     @override
     async def async_added_to_hass(self) -> None:
@@ -222,6 +320,7 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
     @override
     async def async_will_remove_from_hass(self) -> None:
         """Unregister update callback when entity is removed."""
+        self._cancel_fade()
         self._device.set_update_callback(None)
         await super().async_will_remove_from_hass()
 

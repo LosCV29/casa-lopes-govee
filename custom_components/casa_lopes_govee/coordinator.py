@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import datetime
 import logging
-from typing import override
+from typing import Any, override
 
 from govee_local_api import GoveeController, GoveeDevice
 
@@ -20,7 +20,10 @@ from .const import (
     CONF_MULTICAST_ADDRESS_DEFAULT,
     CONF_TARGET_PORT_DEFAULT,
     DOMAIN,
+    SCAN_INFO_KEYS,
     SCAN_INTERVAL,
+    TRANSITION_OFF,
+    TRANSITION_ON,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,6 +63,27 @@ async def async_cleanup_controller(controller: GoveeController) -> None:
         )
 
 
+class CasaLopesGoveeController(GoveeController):
+    """Controller that also keeps the firmware details from the scan reply."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Initialize the controller."""
+        super().__init__(*args, **kwargs)
+        self.scan_info: dict[str, dict[str, str]] = {}
+
+    @override
+    async def _handle_scan_response(self, message, addr, protocol) -> None:
+        # Record before the library handles the reply, so the details are
+        # already there when the discovery callback creates the entities.
+        if fingerprint := message.device:
+            self.scan_info[fingerprint] = {
+                key: str(value)
+                for key in SCAN_INFO_KEYS
+                if (value := message.data.get(key))
+            }
+        await super()._handle_scan_response(message, addr, protocol)
+
+
 class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
     """Govee light local coordinator."""
 
@@ -80,7 +104,7 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
             update_interval=SCAN_INTERVAL,
         )
 
-        self._controller = GoveeController(
+        self._controller = CasaLopesGoveeController(
             loop=hass.loop,
             logger=_LOGGER,
             listening_addresses=listening_addresses,
@@ -92,6 +116,11 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
             update_enabled=False,
         )
         self._rebind_lock = asyncio.Lock()
+        self._discovery_listeners: list[Callable[[GoveeDevice], None]] = []
+        self._controller.set_device_discovered_callback(self._async_device_discovered)
+        # Default transition seconds per device fingerprint, set by the number
+        # entities and read by the light.
+        self._transition_defaults: dict[str, dict[str, float]] = {}
 
     async def start(self) -> None:
         """Start the Govee coordinator."""
@@ -103,12 +132,40 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
         log_bound_addresses(self._controller)
 
     @callback
-    def set_discovery_callback(
-        self, discovery_callback: Callable[[GoveeDevice, bool], bool]
+    def async_add_discovery_listener(
+        self, listener: Callable[[GoveeDevice], None]
     ) -> None:
-        """Set discovery callback for automatic Govee light discovery."""
+        """Call the listener for every Govee device discovered from now on."""
 
-        self._controller.set_device_discovered_callback(discovery_callback)
+        self._discovery_listeners.append(listener)
+
+    @callback
+    def _async_device_discovered(self, device: GoveeDevice, is_new: bool) -> bool:
+        """Tell every platform about a new device; always accept the device."""
+
+        if is_new:
+            for listener in self._discovery_listeners:
+                listener(device)
+        return True
+
+    def scan_info(self, device: GoveeDevice) -> dict[str, str]:
+        """Return the firmware details the device reported in its scan reply."""
+
+        return self._controller.scan_info.get(device.fingerprint, {})
+
+    def default_transition(self, device: GoveeDevice, direction: str) -> float:
+        """Return the default on or off transition in seconds for a device."""
+
+        return self._transition_defaults.get(device.fingerprint, {}).get(direction, 0.0)
+
+    def set_default_transition(
+        self, device: GoveeDevice, direction: str, seconds: float
+    ) -> None:
+        """Store the default on or off transition for a device."""
+
+        if direction not in (TRANSITION_ON, TRANSITION_OFF):
+            raise ValueError(f"Unknown transition direction: {direction}")
+        self._transition_defaults.setdefault(device.fingerprint, {})[direction] = seconds
 
     async def async_cleanup(self) -> None:
         """Stop the controller and wait for its sockets to close."""
