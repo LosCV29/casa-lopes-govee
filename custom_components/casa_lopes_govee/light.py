@@ -4,6 +4,8 @@ import asyncio
 import logging
 from typing import Any, override
 
+import voluptuous as vol
+
 from govee_local_api import GoveeDevice, GoveeLightFeatures
 
 from homeassistant.components.light import (
@@ -18,11 +20,11 @@ from homeassistant.components.light import (
     filter_supported_color_modes,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from homeassistant.util import dt as dt_util
 
-from .const import DEVICE_TIMEOUT, TRANSITION_OFF, TRANSITION_ON
+from .const import TRANSITION_OFF, TRANSITION_ON
 from .coordinator import GoveeLocalApiCoordinator, GoveeLocalConfigEntry
 from .entity import govee_device_info
 from .fade import MIN_BRIGHTNESS_PCT, ha_to_pct, plan_fade
@@ -30,6 +32,9 @@ from .fade import MIN_BRIGHTNESS_PCT, ha_to_pct, plan_fade
 _LOGGER = logging.getLogger(__name__)
 
 _NONE_SCENE = "none"
+
+SERVICE_BLUETOOTH_POWER = "bluetooth_power"
+ATTR_ON = "on"
 
 
 async def async_setup_entry(
@@ -50,6 +55,12 @@ async def async_setup_entry(
     )
 
     coordinator.async_add_discovery_listener(add_device)
+
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        SERVICE_BLUETOOTH_POWER,
+        {vol.Required(ATTR_ON): cv.boolean},
+        "async_bluetooth_power",
+    )
 
 
 class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
@@ -133,19 +144,23 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         """
         if not super().available:
             return False
-        return dt_util.utcnow() - self._device.lastseen < DEVICE_TIMEOUT
+        # Off Wi-Fi but still heard over Bluetooth counts as available: power
+        # and brightness keep working through the Bluetooth path.
+        return self.coordinator.lan_reachable(
+            self._device
+        ) or self.coordinator.bluetooth_present(self._device)
 
     @property
     @override
     def is_on(self) -> bool:
         """Return true if device is on (brightness above 0)."""
-        return self._device.on
+        return self.coordinator.is_on(self._device)
 
     @property
     @override
     def brightness(self) -> int:
         """Return the brightness of this light between 0..255."""
-        return int((self._device.brightness / 100.0) * 255.0)
+        return int((self.coordinator.brightness_pct(self._device) / 100.0) * 255.0)
 
     @property
     @override
@@ -195,10 +210,10 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         fade_plan: list[tuple[float, int]] = []
         transition = self._transition_seconds(kwargs, TRANSITION_ON)
         if transition > 0 and self._supports_brightness:
-            start_pct = self._device.brightness if was_on else MIN_BRIGHTNESS_PCT
+            start_pct = self.coordinator.brightness_pct(self._device) if was_on else MIN_BRIGHTNESS_PCT
             end_pct = target_pct
-            if end_pct is None and self._device.brightness > MIN_BRIGHTNESS_PCT:
-                end_pct = self._device.brightness
+            if end_pct is None and self.coordinator.brightness_pct(self._device) > MIN_BRIGHTNESS_PCT:
+                end_pct = self.coordinator.brightness_pct(self._device)
             if end_pct is not None:
                 fade_plan = plan_fade(start_pct, end_pct, transition)
                 if fade_plan and not was_on:
@@ -245,7 +260,7 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         """Turn the device off."""
         interrupted_target = self._cancel_fade()
         transition = self._transition_seconds(kwargs, TRANSITION_OFF)
-        current_pct = self._device.brightness
+        current_pct = self.coordinator.brightness_pct(self._device)
 
         if self._resume_brightness_pct is None:
             if interrupted_target is not None:
@@ -275,9 +290,18 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
 
     def _transition_seconds(self, kwargs: dict[str, Any], direction: str) -> float:
         """Return the transition for a call: its own, or the device default."""
+        if not self.coordinator.lan_reachable(self._device):
+            # A fade is many commands; over Bluetooth each one is a connection.
+            return 0.0
         if ATTR_TRANSITION in kwargs:
             return max(0.0, float(kwargs[ATTR_TRANSITION]))
         return self.coordinator.default_transition(self._device, direction)
+
+    async def async_bluetooth_power(self, on: bool) -> None:
+        """Switch the light over Bluetooth even while it is on Wi-Fi."""
+        self._cancel_fade()
+        await self.coordinator.async_bluetooth_power(self._device, on)
+        self.async_write_ha_state()
 
     def _cancel_fade(self) -> int | None:
         """Stop a running fade and return the level a fade-in was heading for."""

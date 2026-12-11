@@ -1,0 +1,10 @@
+bluetooth_power:
+  target:
+    entity:
+      integration: casa_lopes_govee
+      domain: light
+  fields:
+    "on":
+      required: true
+      selector:
+        boolean:

@@ -42,3 +42,13 @@ SCAN_INFO_KEYS = (
 TRANSITION_ON = "on"
 TRANSITION_OFF = "off"
 MAX_TRANSITION_SECONDS = 60
+
+# How a light is currently reached.
+CONNECTION_WIFI = "wifi"
+CONNECTION_BLUETOOTH = "bluetooth"
+CONNECTION_OFFLINE = "offline"
+CONNECTIONS = [CONNECTION_WIFI, CONNECTION_BLUETOOTH, CONNECTION_OFFLINE]
+
+# Seconds after a device is discovered, or commanded over Bluetooth, before
+# asking it for its status over the LAN.
+STATUS_REQUEST_DELAY = 1.5

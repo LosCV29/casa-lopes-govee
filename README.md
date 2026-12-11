@@ -14,6 +14,7 @@ house can run on one local integration.
 | --- | --- |
 | 0.1.0 | Baseline. Same behavior as the built-in integration: on/off, brightness, color, color temperature, and scenes as light effects. Only the domain and name differ. |
 | 0.2.0 | Adds transitions, per-light default transition times, and diagnostic sensors. See below. |
+| 0.3.0 | Adds a Bluetooth path for lights that are off Wi-Fi, a connection sensor, and a status request on discovery. |
 
 ## What it adds over the built-in integration
 
@@ -27,6 +28,24 @@ house can run on one local integration.
   the transition used when a call gives none. Stored by Home Assistant.
 - **Wi-Fi firmware, Bluetooth firmware, IP address** (diagnostic sensors, per
   light), read from the light's discovery reply.
+
+## Bluetooth path
+
+Govee lights keep advertising over Bluetooth after they fall off Wi-Fi, and they
+accept plain power and brightness commands there (no pairing). Home Assistant's
+Bluetooth adapters and proxies are used, so a light only needs to be in range of
+one of them. The light's Bluetooth address is the last 6 bytes of its LAN id.
+
+- **Rule:** a light that answered on the LAN within 90 seconds is driven over the
+  LAN. Any other light is driven over Bluetooth. There is no retry on the other path.
+- **Over Bluetooth:** on, off and brightness. Color, color temperature and scenes
+  raise an error, and transitions are skipped.
+- **Availability:** a light is available while it is on Wi-Fi or heard over Bluetooth.
+- **Connection sensor** (per light): Wi-Fi, Bluetooth or Offline.
+- **`casa_lopes_govee.bluetooth_power`** (action, `on: true/false`): switches a
+  light over Bluetooth even while it is on Wi-Fi. For testing the Bluetooth path.
+- Tested on real hardware with the H61E6 only. Home Assistant sees a change made
+  over Bluetooth at the next LAN status reply.
 
 ## Planned
 
@@ -43,8 +62,8 @@ Run it with a Python that has Home Assistant installed:
 
 ## Known limits
 
-- **It does not fix Wi-Fi dropouts.** A light that falls off Wi-Fi is unreachable
-  over LAN as well.
+- **It does not fix Wi-Fi dropouts.** A light that falls off Wi-Fi stays off Wi-Fi;
+  the Bluetooth path only keeps power and brightness working meanwhile.
 - **It cannot run next to the built-in integration.** Both listen on UDP port
   4002. Remove the built-in "Govee lights local" entry before adding this one.
 - **Scene and music mode are not reported back.** The light's status reply only

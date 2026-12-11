@@ -6,13 +6,17 @@ from typing import override
 
 from govee_local_api import GoveeDevice
 
-from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+)
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import SCAN_KEY_BLE_FIRMWARE, SCAN_KEY_WIFI_FIRMWARE
+from .const import CONNECTIONS, SCAN_KEY_BLE_FIRMWARE, SCAN_KEY_WIFI_FIRMWARE
 from .coordinator import GoveeLocalApiCoordinator, GoveeLocalConfigEntry
 from .entity import govee_device_info
 
@@ -25,6 +29,13 @@ class GoveeSensorDescription(SensorEntityDescription):
 
 
 SENSORS: tuple[GoveeSensorDescription, ...] = (
+    GoveeSensorDescription(
+        key="connection",
+        translation_key="connection",
+        device_class=SensorDeviceClass.ENUM,
+        options=CONNECTIONS,
+        value_fn=lambda coordinator, device: coordinator.connection(device),
+    ),
     GoveeSensorDescription(
         key="wifi_firmware",
         translation_key="wifi_firmware",

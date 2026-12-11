@@ -162,6 +162,14 @@
       },
       "ip_address": {
         "name": "IP address"
+      },
+      "connection": {
+        "name": "Connection",
+        "state": {
+          "wifi": "Wi-Fi",
+          "bluetooth": "Bluetooth",
+          "offline": "Offline"
+        }
       }
     },
     "number": {
@@ -188,6 +196,18 @@
     },
     "port_in_use": {
       "message": "Port {port} is already in use"
+    }
+  },
+  "services": {
+    "bluetooth_power": {
+      "name": "Bluetooth power",
+      "description": "Switches a light on or off over Bluetooth, even while it is on Wi-Fi. Meant for testing the Bluetooth path.",
+      "fields": {
+        "on": {
+          "name": "On",
+          "description": "True to switch on, false to switch off."
+        }
+      }
     }
   }
 }

@@ -10,7 +10,11 @@ from govee_local_api import GoveeController, GoveeDevice
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
+
+from . import ble
 
 from .const import (
     CLEANUP_TIMEOUT,
@@ -19,9 +23,14 @@ from .const import (
     CONF_LISTENING_PORT_DEFAULT,
     CONF_MULTICAST_ADDRESS_DEFAULT,
     CONF_TARGET_PORT_DEFAULT,
+    CONNECTION_BLUETOOTH,
+    CONNECTION_OFFLINE,
+    CONNECTION_WIFI,
+    DEVICE_TIMEOUT,
     DOMAIN,
     SCAN_INFO_KEYS,
     SCAN_INTERVAL,
+    STATUS_REQUEST_DELAY,
     TRANSITION_OFF,
     TRANSITION_ON,
 )
@@ -121,6 +130,9 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
         # Default transition seconds per device fingerprint, set by the number
         # entities and read by the light.
         self._transition_defaults: dict[str, dict[str, float]] = {}
+        # Last state each light reported over Bluetooth, used while it is off Wi-Fi.
+        self._bluetooth_state: dict[str, dict[str, bool | int]] = {}
+        self._bluetooth_locks: dict[str, asyncio.Lock] = {}
 
     async def start(self) -> None:
         """Start the Govee coordinator."""
@@ -146,7 +158,88 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
         if is_new:
             for listener in self._discovery_listeners:
                 listener(device)
+            # Ask for status once the library has registered the device, so the
+            # entity does not sit at a default "off" until the next poll.
+            self._async_request_status_soon()
         return True
+
+    @callback
+    def _async_request_status_soon(self) -> None:
+        """Ask every known light for its status over the LAN, shortly."""
+
+        @callback
+        def _request() -> None:
+            if self._controller.protocols:
+                self._controller.send_update_message()
+
+        self.hass.loop.call_later(STATUS_REQUEST_DELAY, _request)
+
+    def lan_reachable(self, device: GoveeDevice) -> bool:
+        """Return True if the light answered on the LAN recently."""
+
+        return dt_util.utcnow() - device.lastseen < DEVICE_TIMEOUT
+
+    def bluetooth_present(self, device: GoveeDevice) -> bool:
+        """Return True if a Bluetooth adapter or proxy currently hears the light."""
+
+        return ble.async_present(self.hass, device.fingerprint)
+
+    def connection(self, device: GoveeDevice) -> str:
+        """Return how the light is reached right now."""
+
+        if self.lan_reachable(device):
+            return CONNECTION_WIFI
+        if self.bluetooth_present(device):
+            return CONNECTION_BLUETOOTH
+        return CONNECTION_OFFLINE
+
+    def is_on(self, device: GoveeDevice) -> bool:
+        """Return the power state, from the LAN or the last Bluetooth report."""
+
+        if self.lan_reachable(device):
+            return device.on
+        return bool(self._bluetooth_state.get(device.fingerprint, {}).get("on", device.on))
+
+    def brightness_pct(self, device: GoveeDevice) -> int:
+        """Return the brightness percent, from the LAN or the last Bluetooth report."""
+
+        if self.lan_reachable(device):
+            return device.brightness
+        return int(
+            self._bluetooth_state.get(device.fingerprint, {}).get(
+                "brightness", device.brightness
+            )
+        )
+
+    async def async_bluetooth_send(
+        self, device: GoveeDevice, frames: list[bytes], assumed: dict[str, bool | int]
+    ) -> None:
+        """Send frames over Bluetooth and keep the state the light reports back."""
+
+        lock = self._bluetooth_locks.setdefault(device.fingerprint, asyncio.Lock())
+        async with lock:
+            reported = await ble.async_send(
+                self.hass, device.fingerprint, f"Govee {device.sku}", frames
+            )
+        state = self._bluetooth_state.setdefault(device.fingerprint, {})
+        state.update(assumed)
+        state.update(reported)
+        if self.lan_reachable(device):
+            self._async_request_status_soon()
+        self.async_update_listeners()
+
+    async def async_bluetooth_power(self, device: GoveeDevice, on: bool) -> None:
+        """Switch a light over Bluetooth, whatever its Wi-Fi state."""
+
+        await self.async_bluetooth_send(device, [ble.power_frame(on)], {"on": on})
+
+    def _require_lan(self, device: GoveeDevice, what: str) -> None:
+        """Refuse commands that only exist on the LAN while a light is off Wi-Fi."""
+
+        if not self.lan_reachable(device):
+            raise HomeAssistantError(
+                f"Govee {device.sku} is off Wi-Fi; {what} is not available over Bluetooth"
+            )
 
     def scan_info(self, device: GoveeDevice) -> dict[str, str]:
         """Return the firmware details the device reported in its scan reply."""
@@ -174,30 +267,47 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
         await self.async_wait_rebind()
         await async_cleanup_controller(self._controller)
 
+    # Transport rule for every command: a light that answered on the LAN within
+    # DEVICE_TIMEOUT is driven over the LAN, any other light over Bluetooth.
+
     async def turn_on(self, device: GoveeDevice) -> None:
         """Turn on the light."""
-        await device.turn_on()
+        if self.lan_reachable(device):
+            await device.turn_on()
+        else:
+            await self.async_bluetooth_power(device, True)
 
     async def turn_off(self, device: GoveeDevice) -> None:
         """Turn off the light."""
-        await device.turn_off()
+        if self.lan_reachable(device):
+            await device.turn_off()
+        else:
+            await self.async_bluetooth_power(device, False)
 
     async def set_brightness(self, device: GoveeDevice, brightness: int) -> None:
         """Set light brightness."""
-        await device.set_brightness(brightness)
+        if self.lan_reachable(device):
+            await device.set_brightness(brightness)
+        else:
+            await self.async_bluetooth_send(
+                device, [ble.brightness_frame(brightness)], {"brightness": brightness}
+            )
 
     async def set_rgb_color(
         self, device: GoveeDevice, red: int, green: int, blue: int
     ) -> None:
         """Set light RGB color."""
+        self._require_lan(device, "color")
         await device.set_rgb_color(red, green, blue)
 
     async def set_temperature(self, device: GoveeDevice, temperature: int) -> None:
         """Set light color in kelvin."""
+        self._require_lan(device, "color temperature")
         await device.set_temperature(temperature)
 
     async def set_scene(self, device: GoveeDevice, scene: str) -> None:
         """Set light scene."""
+        self._require_lan(device, "scenes")
         await device.set_scene(scene)
 
     @property

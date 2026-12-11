@@ -17,7 +17,7 @@ from govee_local_api.light_capabilities import GOVEE_LIGHT_CAPABILITIES  # noqa:
 
 from homeassistant.components.light import LightEntityFeature  # noqa: E402
 
-from casa_lopes_govee import number, sensor  # noqa: E402, F401
+from casa_lopes_govee import ble, number, sensor  # noqa: E402, F401
 from casa_lopes_govee.const import TRANSITION_OFF, TRANSITION_ON  # noqa: E402
 from casa_lopes_govee.coordinator import CasaLopesGoveeController  # noqa: E402
 from casa_lopes_govee.light import GoveeLight  # noqa: E402
@@ -61,6 +61,25 @@ class FakeCoordinator:
 
     def default_transition(self, device, direction):
         return self.defaults[direction]
+
+    lan = True
+    bluetooth = True
+
+    def lan_reachable(self, device):
+        return self.lan
+
+    def bluetooth_present(self, device):
+        return self.bluetooth
+
+    def is_on(self, device):
+        return device.on
+
+    def brightness_pct(self, device):
+        return device.brightness
+
+    async def async_bluetooth_power(self, device, on):
+        self.calls.append(("bluetooth_power", on))
+        device.on = on
 
     async def turn_on(self, device):
         self.calls.append(("on",))
@@ -156,6 +175,34 @@ async def main() -> None:
     coordinator.calls.clear()
     await light.async_turn_off(transition=0)
     assert coordinator.calls == [("off",)], coordinator.calls
+
+    # 10. Off Wi-Fi: still available while Bluetooth hears it, and no fades.
+    coordinator.lan = False
+    assert light.available
+    coordinator.calls.clear()
+    await light.async_turn_on()
+    await light.async_turn_off(transition=5)
+    assert coordinator.calls == [("on",), ("off",)], coordinator.calls
+    coordinator.bluetooth = False
+    assert not light.available
+    coordinator.lan = coordinator.bluetooth = True
+
+    # 11. The forced Bluetooth action goes to the Bluetooth path.
+    coordinator.calls.clear()
+    await light.async_bluetooth_power(True)
+    assert coordinator.calls == [("bluetooth_power", True)]
+
+    # 12. Bluetooth frames match what was captured from a real H61E6.
+    assert ble.power_frame(True).hex() == "3301010000000000000000000000000000000033"
+    assert ble.power_frame(False).hex() == "3301000000000000000000000000000000000032"
+    assert ble.frame(0xAA, 0x01).hex() == "aa010000000000000000000000000000000000ab"
+    assert ble.ble_address("1A:33:E8:6E:80:C6:31:26") == "E8:6E:80:C6:31:26"
+    assert ble.parse_state([
+        bytes.fromhex("aa010100000000000000000000000000000000aa"),
+        bytes.fromhex("aa046400000000000000000000000000000000ca"),
+        bytes.fromhex("ee300101010000000000000000000000000000df"),
+    ]) == {"on": True, "brightness": 100}
+    print("10-12 bluetooth path checks pass")
 
     # 9. The controller subclass keeps the scan reply's firmware fields.
     assert "_handle_scan_response" in CasaLopesGoveeController.__dict__
