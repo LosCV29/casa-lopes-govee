@@ -17,7 +17,14 @@ from govee_local_api.light_capabilities import GOVEE_LIGHT_CAPABILITIES  # noqa:
 
 from homeassistant.components.light import LightEntityFeature  # noqa: E402
 
-from casa_lopes_govee import ble, number, sensor  # noqa: E402, F401
+from casa_lopes_govee import (  # noqa: E402, F401
+    binary_sensor,
+    ble,
+    button,
+    number,
+    select,
+    sensor,
+)
 from casa_lopes_govee.const import TRANSITION_OFF, TRANSITION_ON  # noqa: E402
 from casa_lopes_govee.coordinator import CasaLopesGoveeController  # noqa: E402
 from casa_lopes_govee.light import GoveeLight  # noqa: E402
@@ -56,9 +63,53 @@ class FakeCoordinator:
         self.confirmed: list[bool] = []
         self.config_entry = FakeEntry()
         self.defaults = {TRANSITION_ON: 0.0, TRANSITION_OFF: 0.0}
+        self.turn_on_pct = 0
+        self.scene: str | None = None
+        self.pressed: list[str] = []
+
+    def turn_on_brightness(self, device):
+        return self.turn_on_pct
+
+    def async_set_active_scene(self, device, scene):
+        self.scene = scene
+
+    def active_scene(self, device):
+        return self.scene
+
+    def last_seen(self, device):
+        return device.lastseen.replace(second=0, microsecond=0)
+
+    def response_time_ms(self, device):
+        return 90
+
+    def commands_resent(self, device):
+        return 2
+
+    def connection(self, device):
+        return "wifi"
+
+    async def async_refresh_status(self, device):
+        self.pressed.append("refresh")
+
+    async def async_identify(self, device):
+        self.pressed.append("identify")
 
     def scan_info(self, device):
-        return {"wifiVersionSoft": "1.01.09", "wifiVersionHard": "1.07.00"}
+        return {
+            "wifiVersionSoft": "1.01.09",
+            "wifiVersionHard": "1.07.00",
+            "bleVersionSoft": "1.00.23",
+            "bleVersionHard": "3.05.00",
+        }
+
+    async def set_rgb_color(self, device, red, green, blue):
+        self.calls.append(("rgb", red, green, blue))
+
+    async def set_temperature(self, device, temperature):
+        self.calls.append(("kelvin", temperature))
+
+    async def set_scene(self, device, scene):
+        self.calls.append(("scene", scene))
 
     def default_transition(self, device, direction):
         return self.defaults[direction]
@@ -219,6 +270,59 @@ async def main() -> None:
     assert coordinator.confirmed[-1] is True and not any(coordinator.confirmed[:-1]), coordinator.confirmed
     assert coordinator.calls[-1] == ("off",), coordinator.calls
     print("13 fade confirms only its last step")
+
+    # 15. Turn-on brightness: applies from off when the call gives none, and
+    #     never overrides a brightness the call does give or a light already on.
+    light, coordinator, device = make_light()
+    coordinator.turn_on_pct = 80
+    await light.async_turn_on()
+    assert coordinator.calls == [("brightness", 80), ("on",)], coordinator.calls
+    coordinator.calls.clear(); device.on = False
+    await light.async_turn_on(brightness=128)
+    assert coordinator.calls[0] == ("brightness", 50), coordinator.calls
+    coordinator.calls.clear()  # light is now on
+    await light.async_turn_on()
+    assert ("brightness", 80) not in coordinator.calls, coordinator.calls
+    coordinator.turn_on_pct = 0; coordinator.calls.clear(); device.on = False
+    await light.async_turn_on()
+    assert coordinator.calls == [("on",)], coordinator.calls
+    print("15 turn-on brightness")
+
+    # 16. The new entities build against real Home Assistant classes and read
+    #     the right values.
+    values = {
+        d.key: sensor.GoveeDiagnosticSensor(coordinator, device, d).native_value
+        for d in sensor.SENSORS
+    }
+    assert values["response_time"] == 90 and values["commands_resent"] == 2, values
+    assert values["last_seen"].second == 0 and values["last_seen"].tzinfo is not None
+    assert values["wifi_hardware"] and values["bluetooth_hardware"], values
+    assert len(sensor.SENSORS) == 9, len(sensor.SENSORS)
+    connectivity = binary_sensor.GoveeConnectivitySensor(coordinator, device)
+    coordinator.lan = True
+    assert connectivity.is_on is True
+    coordinator.lan = False
+    assert connectivity.is_on is False
+    coordinator.lan = True
+    for description in button.BUTTONS:
+        await button.GoveeButton(coordinator, device, description).async_press()
+    assert coordinator.pressed == ["refresh", "identify"], coordinator.pressed
+    scenes = select.GoveeSceneSelect(coordinator, device)
+    assert scenes.options[0] == "none" and len(scenes.options) == 1 + len(device.capabilities.scenes)
+    assert scenes.current_option == "none"
+    coordinator.scene = scenes.options[1]
+    assert scenes.current_option == scenes.options[1]
+    brightness_number = number.GoveeTurnOnBrightnessNumber(coordinator, device)
+    assert brightness_number.native_value == 0 and brightness_number.native_max_value == 100
+    print("16 new entities:", sorted(values), "+ connectivity, 2 buttons, scene select, turn-on brightness")
+
+    # 17. The light records its scene for the dropdown.
+    light, coordinator, device = make_light()
+    await light.async_turn_on(effect=light.effect_list[1])
+    assert coordinator.scene == light.effect_list[1], coordinator.scene
+    await light.async_turn_on(rgb_color=(255, 0, 0))
+    assert coordinator.scene is None, coordinator.scene
+    print("17 scene tracking")
 
     # 14. A status reply reaches whoever asked, as the state the light reported.
     assert "_handle_status_update_response" in CasaLopesGoveeController.__dict__

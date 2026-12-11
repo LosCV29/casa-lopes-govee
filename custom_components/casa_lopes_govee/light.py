@@ -201,6 +201,11 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         target_pct: int | None = None
         if ATTR_BRIGHTNESS in kwargs:
             target_pct = ha_to_pct(float(kwargs[ATTR_BRIGHTNESS]))
+        elif not was_on and (
+            turn_on_pct := self.coordinator.turn_on_brightness(self._device)
+        ):
+            # The light has a set level to come on at; the call gave none.
+            target_pct = turn_on_pct
         elif interrupted_target is not None:
             # A fade-in was still running; finish at the level it was heading for.
             target_pct = interrupted_target
@@ -255,6 +260,8 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         self._resume_brightness_pct = None
         if fade_plan:
             self._start_fade(fade_plan, then_off=False)
+
+        self.coordinator.async_set_active_scene(self._device, self._attr_effect)
 
         self.async_write_ha_state()
 

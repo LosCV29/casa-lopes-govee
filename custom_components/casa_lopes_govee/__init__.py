@@ -15,7 +15,14 @@ from homeassistant.helpers.event import async_track_time_interval
 from .const import DISCOVERY_TIMEOUT, DOMAIN, REBIND_INTERVAL
 from .coordinator import GoveeLocalApiCoordinator, GoveeLocalConfigEntry
 
-PLATFORMS: list[Platform] = [Platform.LIGHT, Platform.NUMBER, Platform.SENSOR]
+PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.LIGHT,
+    Platform.NUMBER,
+    Platform.SELECT,
+    Platform.SENSOR,
+]
 
 # Bind errors that clear up on their own (port freed, adapter back, resources
 # released); anything else needs user intervention and must not retry.

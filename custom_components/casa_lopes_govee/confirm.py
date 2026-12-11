@@ -61,6 +61,8 @@ class CommandConfirmer:
         self._resend = resend
         self._sleep = sleep
         self._expected: dict[str, State] = {}
+        # Times a command had to be sent again, per light, since start.
+        self.resends: dict[str, int] = {}
 
     def expect(self, key: str, **fields: Any) -> None:
         """Record what a command just asked a light for."""
@@ -111,6 +113,7 @@ class CommandConfirmer:
                         send + 1,
                         CONFIRM_SENDS,
                     )
+                    self.resends[key] = self.resends.get(key, 0) + 1
                     await self._resend(device, missing)
             _LOGGER.error(
                 "%s never confirmed %s after %d sends; the light did not do it",

@@ -65,6 +65,14 @@ CONF_DEVICES = "devices"
 # Power and brightness are confirmed on every model.
 COLOR_READBACK_MODELS = frozenset({"H61E6"})
 
+# Status replies kept per light for the response time sensor (their median).
+RESPONSE_SAMPLES = 10
+# Seconds a manual status refresh waits for the light to answer.
+REFRESH_TIMEOUT = 2.0
+# Identify: how many times the light blinks, and seconds between its switches.
+IDENTIFY_BLINKS = 2
+IDENTIFY_INTERVAL = 0.8
+
 # Seconds after a device is discovered, or commanded over Bluetooth, before
 # asking it for its status over the LAN.
 STATUS_REQUEST_DELAY = 1.5

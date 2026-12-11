@@ -1,9 +1,12 @@
 """Coordinator for Govee light local."""
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime
 import logging
+from statistics import median
+import time
 from typing import Any, override
 
 from govee_local_api import GoveeController, GoveeDevice
@@ -38,6 +41,10 @@ from .const import (
     CONNECTION_WIFI,
     DEVICE_TIMEOUT,
     DOMAIN,
+    IDENTIFY_BLINKS,
+    IDENTIFY_INTERVAL,
+    REFRESH_TIMEOUT,
+    RESPONSE_SAMPLES,
     SCAN_INFO_KEYS,
     SCAN_INTERVAL,
     STATUS_REQUEST_DELAY,
@@ -90,6 +97,15 @@ class CasaLopesGoveeController(GoveeController):
         super().__init__(*args, **kwargs)
         self.scan_info: dict[str, dict[str, str]] = {}
         self._status_waiters: dict[str, list[asyncio.Future[State]]] = {}
+        # When the last status request went to each light, and how long its
+        # recent replies took, in milliseconds.
+        self._status_sent: dict[str, float] = {}
+        self.response_ms: dict[str, deque[float]] = {}
+
+    @override
+    def _send_update_message(self, device: GoveeDevice) -> None:
+        self._status_sent[device.fingerprint] = time.monotonic()
+        super()._send_update_message(device)
 
     @override
     async def _handle_status_update_response(self, message, addr, protocol) -> None:
@@ -97,6 +113,10 @@ class CasaLopesGoveeController(GoveeController):
         # Hand the state the light itself reported to whoever asked for it. The
         # device object cannot be used for this: it also holds assumed state.
         if device := self.get_device_by_ip(addr[0]):
+            if (sent := self._status_sent.pop(device.fingerprint, None)) is not None:
+                self.response_ms.setdefault(
+                    device.fingerprint, deque(maxlen=RESPONSE_SAMPLES)
+                ).append((time.monotonic() - sent) * 1000)
             state: State = {
                 FIELD_ON: message.is_on,
                 FIELD_BRIGHTNESS: message.brightness,
@@ -186,6 +206,11 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
             self._controller.async_read_status, self._async_resend
         )
         self._confirm_tasks: dict[str, asyncio.Task[None]] = {}
+        # Brightness percent a light is set to when switched on (0 = leave it),
+        # set by the number entity and read by the light.
+        self._turn_on_brightness: dict[str, int] = {}
+        # Scene each light was last put in through Home Assistant.
+        self._active_scene: dict[str, str | None] = {}
 
     async def start(self) -> None:
         """Start the Govee coordinator."""
@@ -309,6 +334,73 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
             raise HomeAssistantError(
                 f"Govee {device.sku} is off Wi-Fi; {what} is not available over Bluetooth"
             )
+
+    def last_seen(self, device: GoveeDevice) -> datetime:
+        """Return when the light last answered, to the minute.
+
+        Whole minutes keep a healthy light from writing a new state every poll.
+        """
+
+        return device.lastseen.replace(second=0, microsecond=0)
+
+    def response_time_ms(self, device: GoveeDevice) -> int | None:
+        """Return the median of the light's recent status reply times, to 10 ms."""
+
+        samples = self._controller.response_ms.get(device.fingerprint)
+        if not samples:
+            return None
+        return int(round(median(samples) / 10.0) * 10)
+
+    def commands_resent(self, device: GoveeDevice) -> int:
+        """Return how many times a command to the light had to be sent again."""
+
+        return self._confirmer.resends.get(device.fingerprint, 0)
+
+    def turn_on_brightness(self, device: GoveeDevice) -> int:
+        """Return the brightness percent the light comes on at; 0 leaves it alone."""
+
+        return self._turn_on_brightness.get(device.fingerprint, 0)
+
+    def set_turn_on_brightness(self, device: GoveeDevice, percent: int) -> None:
+        """Store the brightness percent the light comes on at."""
+
+        self._turn_on_brightness[device.fingerprint] = percent
+
+    def active_scene(self, device: GoveeDevice) -> str | None:
+        """Return the scene the light was last put in through Home Assistant."""
+
+        return self._active_scene.get(device.fingerprint)
+
+    @callback
+    def async_set_active_scene(self, device: GoveeDevice, scene: str | None) -> None:
+        """Record the light's scene and tell the entities that show it."""
+
+        if self._active_scene.get(device.fingerprint) != scene:
+            self._active_scene[device.fingerprint] = scene
+            self.async_update_listeners()
+
+    async def async_refresh_status(self, device: GoveeDevice) -> None:
+        """Ask one light for its status now."""
+
+        if await self._controller.async_read_status(device, REFRESH_TIMEOUT) is None:
+            raise HomeAssistantError(f"Govee {device.sku} at {device.ip} did not answer")
+        self.async_update_listeners()
+
+    async def async_identify(self, device: GoveeDevice) -> None:
+        """Blink the light, then leave it in the state it started in."""
+
+        self._require_lan(device, "identify")
+        was_on = device.on
+        for _ in range(IDENTIFY_BLINKS):
+            await (device.turn_off() if was_on else device.turn_on())
+            await asyncio.sleep(IDENTIFY_INTERVAL)
+            await (device.turn_on() if was_on else device.turn_off())
+            await asyncio.sleep(IDENTIFY_INTERVAL)
+        # The last switch goes through the confirmed path.
+        if was_on:
+            await self.turn_on(device)
+        else:
+            await self.turn_off(device)
 
     def scan_info(self, device: GoveeDevice) -> dict[str, str]:
         """Return the firmware details the device reported in its scan reply."""

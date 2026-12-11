@@ -1,7 +1,8 @@
-"""Diagnostic sensors for Casa Lopes Govee: firmware versions and IP address."""
+"""Diagnostic sensors for Casa Lopes Govee: connection, versions, address, timing."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import override
 
 from govee_local_api import GoveeDevice
@@ -10,13 +11,20 @@ from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
+    SensorStateClass,
 )
-from homeassistant.const import EntityCategory
+from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONNECTIONS, SCAN_KEY_BLE_FIRMWARE, SCAN_KEY_WIFI_FIRMWARE
+from .const import (
+    CONNECTIONS,
+    SCAN_KEY_BLE_FIRMWARE,
+    SCAN_KEY_BLE_HARDWARE,
+    SCAN_KEY_WIFI_FIRMWARE,
+    SCAN_KEY_WIFI_HARDWARE,
+)
 from .coordinator import GoveeLocalApiCoordinator, GoveeLocalConfigEntry
 from .entity import govee_device_info
 
@@ -25,7 +33,9 @@ from .entity import govee_device_info
 class GoveeSensorDescription(SensorEntityDescription):
     """Describes a Casa Lopes Govee diagnostic sensor."""
 
-    value_fn: Callable[[GoveeLocalApiCoordinator, GoveeDevice], str | None]
+    value_fn: Callable[
+        [GoveeLocalApiCoordinator, GoveeDevice], str | int | datetime | None
+    ]
 
 
 SENSORS: tuple[GoveeSensorDescription, ...] = (
@@ -54,6 +64,41 @@ SENSORS: tuple[GoveeSensorDescription, ...] = (
         key="ip_address",
         translation_key="ip_address",
         value_fn=lambda coordinator, device: device.ip,
+    ),
+    GoveeSensorDescription(
+        key="wifi_hardware",
+        translation_key="wifi_hardware",
+        value_fn=lambda coordinator, device: coordinator.scan_info(device).get(
+            SCAN_KEY_WIFI_HARDWARE
+        ),
+    ),
+    GoveeSensorDescription(
+        key="bluetooth_hardware",
+        translation_key="bluetooth_hardware",
+        value_fn=lambda coordinator, device: coordinator.scan_info(device).get(
+            SCAN_KEY_BLE_HARDWARE
+        ),
+    ),
+    GoveeSensorDescription(
+        key="last_seen",
+        translation_key="last_seen",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda coordinator, device: coordinator.last_seen(device),
+    ),
+    GoveeSensorDescription(
+        key="response_time",
+        translation_key="response_time",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.MILLISECONDS,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+        value_fn=lambda coordinator, device: coordinator.response_time_ms(device),
+    ),
+    GoveeSensorDescription(
+        key="commands_resent",
+        translation_key="commands_resent",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        value_fn=lambda coordinator, device: coordinator.commands_resent(device),
     ),
 )
 
@@ -102,6 +147,6 @@ class GoveeDiagnosticSensor(CoordinatorEntity[GoveeLocalApiCoordinator], SensorE
 
     @property
     @override
-    def native_value(self) -> str | None:
+    def native_value(self) -> str | int | datetime | None:
         """Return the last value reported by the light."""
         return self.entity_description.value_fn(self.coordinator, self._device)

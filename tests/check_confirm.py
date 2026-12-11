@@ -58,6 +58,7 @@ async def main() -> None:
     light.command({"on": True}); c.expect("a", on=True)
     assert await c.async_run("a", light, "light") is True
     assert light.sends == 2 and light.state["on"] is True, light.sends
+    assert c.resends == {"a": 1}, c.resends
 
     # 3. Only what is missing is sent again.
     light = FakeLight(); c = make(light)
@@ -76,6 +77,7 @@ async def main() -> None:
     light.command({"on": True}); c.expect("a", on=True)
     assert await c.async_run("a", light, "light") is False
     assert light.sends == confirm.CONFIRM_SENDS, light.sends
+    assert c.resends == {"a": confirm.CONFIRM_SENDS - 1}, c.resends
     assert light.status_requests == confirm.CONFIRM_SENDS * confirm.CONFIRM_LOOKS
     assert not c.pending("a")
 

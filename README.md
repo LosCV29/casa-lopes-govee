@@ -18,6 +18,7 @@ house can run on one local integration.
 | 0.3.1 | Limits the Bluetooth path to models confirmed to obey it (H61E6); unanswered Bluetooth commands raise an error. |
 | 0.4.0 | Direct scans of every known light, and confirmation of LAN commands with re-send. |
 | 0.4.1 | Scans every 10 seconds instead of 60, so a light with no saved address is found sooner. |
+| 0.5.0 | Adds connectivity, last seen, response time, commands re-sent and hardware version sensors, refresh and identify buttons, a scene dropdown and a turn-on brightness number. |
 
 ## What it adds over the built-in integration
 
@@ -31,6 +32,28 @@ house can run on one local integration.
   the transition used when a call gives none. Stored by Home Assistant.
 - **Wi-Fi firmware, Bluetooth firmware, IP address** (diagnostic sensors, per
   light), read from the light's discovery reply.
+
+## Entities per light
+
+| Entity | Kind | Notes |
+| --- | --- | --- |
+| Light | light | Power, brightness, color, color temperature, scenes as effects, transitions |
+| Scene | select | The same scenes as the effect list; shows the scene last set through Home Assistant |
+| On / Off transition time | number | Default fade, 0 to 60 s |
+| Turn-on brightness | number | Level the light comes on at when a call gives none; 0 leaves it as it was |
+| Identify | button | Blinks the light twice and leaves it as it was |
+| Refresh status | button | Asks the light for its status now |
+| Connectivity | binary sensor | On while the light answers on the LAN |
+| Connection | sensor | wifi, bluetooth or offline |
+| Last seen | sensor | When the light last answered, to the minute |
+| Response time | sensor | Median of the last 10 status replies, to 10 ms |
+| Commands re-sent | sensor | Commands that had to be sent again since start |
+| Wi-Fi / Bluetooth firmware and hardware | sensor | From the scan reply |
+| IP address | sensor | |
+
+A light does not report its scene, so a scene started in the Govee app is not
+shown. A light that is off Wi-Fi when Home Assistant starts has no entities
+until it answers once.
 
 ## LAN reliability
 
