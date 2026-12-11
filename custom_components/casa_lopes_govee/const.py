@@ -8,7 +8,9 @@ MANUFACTURER = "Govee"
 CONF_MULTICAST_ADDRESS_DEFAULT = "239.255.255.250"
 CONF_TARGET_PORT_DEFAULT = 4001
 CONF_LISTENING_PORT_DEFAULT = 4002
-CONF_DISCOVERY_INTERVAL_DEFAULT = 60
+# Seconds between scans. A light whose address is not known yet can only be
+# found by multicast, which it misses about 4 times in 10, so scans are frequent.
+CONF_DISCOVERY_INTERVAL_DEFAULT = 10
 
 SCAN_INTERVAL = timedelta(seconds=30)
 # A device is considered unavailable if we have not heard a status response

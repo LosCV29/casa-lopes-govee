@@ -17,6 +17,7 @@ house can run on one local integration.
 | 0.3.0 | Adds a Bluetooth path for lights that are off Wi-Fi, a connection sensor, and a status request on discovery. |
 | 0.3.1 | Limits the Bluetooth path to models confirmed to obey it (H61E6); unanswered Bluetooth commands raise an error. |
 | 0.4.0 | Direct scans of every known light, and confirmation of LAN commands with re-send. |
+| 0.4.1 | Scans every 10 seconds instead of 60, so a light with no saved address is found sooner. |
 
 ## What it adds over the built-in integration
 
