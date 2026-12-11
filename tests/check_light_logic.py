@@ -68,7 +68,7 @@ class FakeCoordinator:
     def lan_reachable(self, device):
         return self.lan
 
-    def bluetooth_present(self, device):
+    def bluetooth_controllable(self, device):
         return self.bluetooth
 
     def is_on(self, device):

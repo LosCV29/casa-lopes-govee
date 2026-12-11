@@ -15,6 +15,7 @@ house can run on one local integration.
 | 0.1.0 | Baseline. Same behavior as the built-in integration: on/off, brightness, color, color temperature, and scenes as light effects. Only the domain and name differ. |
 | 0.2.0 | Adds transitions, per-light default transition times, and diagnostic sensors. See below. |
 | 0.3.0 | Adds a Bluetooth path for lights that are off Wi-Fi, a connection sensor, and a status request on discovery. |
+| 0.3.1 | Limits the Bluetooth path to models confirmed to obey it (H61E6); unanswered Bluetooth commands raise an error. |
 
 ## What it adds over the built-in integration
 
@@ -44,6 +45,12 @@ one of them. The light's Bluetooth address is the last 6 bytes of its LAN id.
 - **Connection sensor** (per light): Wi-Fi, Bluetooth or Offline.
 - **`casa_lopes_govee.bluetooth_power`** (action, `on: true/false`): switches a
   light over Bluetooth even while it is on Wi-Fi. For testing the Bluetooth path.
+- **Works on the H61E6 only.** The H706A, H7087 and H70B6 were tested and do not
+  work: they accept the Bluetooth connection and then ignore every plain frame,
+  and they do not answer the AES-GCM session handshake other projects use for
+  newer models. Those lights go unavailable when they fall off Wi-Fi; their
+  connection sensor still shows Bluetooth, meaning powered but off Wi-Fi.
+- A Bluetooth command that gets no answer raises an error.
 - Tested on real hardware with the H61E6 only. Home Assistant sees a change made
   over Bluetooth at the next LAN status reply.
 

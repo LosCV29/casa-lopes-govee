@@ -22,6 +22,7 @@ from .const import (
     CONF_DISCOVERY_INTERVAL_DEFAULT,
     CONF_LISTENING_PORT_DEFAULT,
     CONF_MULTICAST_ADDRESS_DEFAULT,
+    BLUETOOTH_CONTROL_MODELS,
     CONF_TARGET_PORT_DEFAULT,
     CONNECTION_BLUETOOTH,
     CONNECTION_OFFLINE,
@@ -183,6 +184,13 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
         """Return True if a Bluetooth adapter or proxy currently hears the light."""
 
         return ble.async_present(self.hass, device.fingerprint)
+
+    def bluetooth_controllable(self, device: GoveeDevice) -> bool:
+        """Return True if the light is heard over Bluetooth and its model obeys it."""
+
+        return device.sku in BLUETOOTH_CONTROL_MODELS and self.bluetooth_present(
+            device
+        )
 
     def connection(self, device: GoveeDevice) -> str:
         """Return how the light is reached right now."""

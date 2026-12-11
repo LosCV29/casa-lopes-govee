@@ -144,11 +144,12 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         """
         if not super().available:
             return False
-        # Off Wi-Fi but still heard over Bluetooth counts as available: power
-        # and brightness keep working through the Bluetooth path.
+        # Off Wi-Fi but controllable over Bluetooth counts as available: power
+        # and brightness keep working through the Bluetooth path. Models that
+        # ignore Bluetooth commands go unavailable, as they cannot be driven.
         return self.coordinator.lan_reachable(
             self._device
-        ) or self.coordinator.bluetooth_present(self._device)
+        ) or self.coordinator.bluetooth_controllable(self._device)
 
     @property
     @override

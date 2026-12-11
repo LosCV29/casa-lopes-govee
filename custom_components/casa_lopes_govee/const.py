@@ -49,6 +49,11 @@ CONNECTION_BLUETOOTH = "bluetooth"
 CONNECTION_OFFLINE = "offline"
 CONNECTIONS = [CONNECTION_WIFI, CONNECTION_BLUETOOTH, CONNECTION_OFFLINE]
 
+# Models confirmed on real hardware to obey plain Bluetooth commands. Tested and
+# NOT working (connect, then ignore every frame, including the published
+# AES-GCM session handshake): H706A, H7087, H70B6.
+BLUETOOTH_CONTROL_MODELS = frozenset({"H61E6"})
+
 # Seconds after a device is discovered, or commanded over Bluetooth, before
 # asking it for its status over the LAN.
 STATUS_REQUEST_DELAY = 1.5

@@ -113,4 +113,11 @@ async def async_send(
         with contextlib.suppress(BleakError, TimeoutError):
             await client.disconnect()
 
-    return parse_state(replies)
+    state = parse_state(replies)
+    if not state:
+        # Newer models accept the connection and then ignore every plain frame.
+        raise HomeAssistantError(
+            f"{name} did not answer over Bluetooth; this model does not accept "
+            "plain Bluetooth commands"
+        )
+    return state
