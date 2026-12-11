@@ -53,6 +53,7 @@ class FakeCoordinator:
 
     def __init__(self) -> None:
         self.calls: list[tuple] = []
+        self.confirmed: list[bool] = []
         self.config_entry = FakeEntry()
         self.defaults = {TRANSITION_ON: 0.0, TRANSITION_OFF: 0.0}
 
@@ -89,8 +90,9 @@ class FakeCoordinator:
         self.calls.append(("off",))
         device.on = False
 
-    async def set_brightness(self, device, brightness):
+    async def set_brightness(self, device, brightness, *, confirm=True):
         self.calls.append(("brightness", brightness))
+        self.confirmed.append(confirm)
         device.brightness = brightness
 
 
@@ -206,6 +208,21 @@ async def main() -> None:
 
     # 9. The controller subclass keeps the scan reply's firmware fields.
     assert "_handle_scan_response" in CasaLopesGoveeController.__dict__
+
+    # 13. Only the last step of a fade is confirmed with the light.
+    light, coordinator, device = make_light()
+    device.on, device.brightness = True, 100
+    coordinator.calls.clear(); coordinator.confirmed.clear()
+    await light.async_turn_off(transition=1.5)
+    await finish_fade(light)
+    assert len(coordinator.confirmed) >= 2, coordinator.confirmed
+    assert coordinator.confirmed[-1] is True and not any(coordinator.confirmed[:-1]), coordinator.confirmed
+    assert coordinator.calls[-1] == ("off",), coordinator.calls
+    print("13 fade confirms only its last step")
+
+    # 14. A status reply reaches whoever asked, as the state the light reported.
+    assert "_handle_status_update_response" in CasaLopesGoveeController.__dict__
+    assert "async_read_status" in CasaLopesGoveeController.__dict__
 
     print("ALL LIGHT LOGIC CHECKS PASS")
 

@@ -54,6 +54,15 @@ CONNECTIONS = [CONNECTION_WIFI, CONNECTION_BLUETOOTH, CONNECTION_OFFLINE]
 # AES-GCM session handshake): H706A, H7087, H70B6.
 BLUETOOTH_CONTROL_MODELS = frozenset({"H61E6"})
 
+# Config entry data key: the last known IP of every light, by fingerprint. Each
+# is scanned directly, so finding a light does not depend on multicast.
+CONF_DEVICES = "devices"
+
+# Models whose status reports the color and color temperature exactly as they
+# were set (confirmed on real hardware), so those commands can be confirmed too.
+# Power and brightness are confirmed on every model.
+COLOR_READBACK_MODELS = frozenset({"H61E6"})
+
 # Seconds after a device is discovered, or commanded over Bluetooth, before
 # asking it for its status over the LAN.
 STATUS_REQUEST_DELAY = 1.5

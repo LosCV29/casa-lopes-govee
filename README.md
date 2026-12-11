@@ -16,6 +16,7 @@ house can run on one local integration.
 | 0.2.0 | Adds transitions, per-light default transition times, and diagnostic sensors. See below. |
 | 0.3.0 | Adds a Bluetooth path for lights that are off Wi-Fi, a connection sensor, and a status request on discovery. |
 | 0.3.1 | Limits the Bluetooth path to models confirmed to obey it (H61E6); unanswered Bluetooth commands raise an error. |
+| 0.4.0 | Direct scans of every known light, and confirmation of LAN commands with re-send. |
 
 ## What it adds over the built-in integration
 
@@ -29,6 +30,30 @@ house can run on one local integration.
   the transition used when a call gives none. Stored by Home Assistant.
 - **Wi-Fi firmware, Bluetooth firmware, IP address** (diagnostic sensors, per
   light), read from the light's discovery reply.
+
+## LAN reliability
+
+Measured on the house network before this was built: a light answered a
+multicast scan 60 to 93% of the time, a direct scan 98% of the time, and about
+1 command in 100 (1 in 20 for one light) was lost with nothing to show for it.
+
+- **Direct scans.** The address of every light is saved in the config entry.
+  Each known light is scanned at its own address, so finding a light after a
+  restart does not depend on multicast. Multicast still runs and finds new
+  lights and changed addresses.
+- **Confirmed commands.** A LAN command is one UDP datagram with no
+  acknowledgement. Every command is sent at once, as before. Half a second
+  later the light is asked for its status; anything it does not report is sent
+  again, three sends in total. A light that never confirms is logged as an
+  error and the entity shows what the light reported. This runs in the
+  background, so a service call does not wait for it.
+- Power and brightness are confirmed on every model. Color and color
+  temperature are confirmed on the models whose status is known to report them
+  exactly (`COLOR_READBACK_MODELS`, the H61E6 so far). Scenes cannot be read
+  back and are not confirmed. The steps inside a fade are not confirmed; the
+  level it ends on is.
+
+None of this helps a light that has dropped off Wi-Fi: see Known limits.
 
 ## Bluetooth path
 
@@ -66,6 +91,11 @@ Home Assistant classes with a fake device (nothing is sent on the network).
 Run it with a Python that has Home Assistant installed:
 
     python tests/check_light_logic.py custom_components
+
+`tests/check_confirm.py` checks command confirmation (lost command, light that
+never answers, newer command replacing an older one) and needs only Python 3.12:
+
+    python tests/check_confirm.py
 
 ## Known limits
 

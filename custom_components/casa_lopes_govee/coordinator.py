@@ -15,7 +15,14 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from . import ble
-
+from .confirm import (
+    FIELD_BRIGHTNESS,
+    FIELD_KELVIN,
+    FIELD_ON,
+    FIELD_RGB,
+    CommandConfirmer,
+    State,
+)
 from .const import (
     CLEANUP_TIMEOUT,
     CLEANUP_WAIT_TIMEOUT,
@@ -23,6 +30,8 @@ from .const import (
     CONF_LISTENING_PORT_DEFAULT,
     CONF_MULTICAST_ADDRESS_DEFAULT,
     BLUETOOTH_CONTROL_MODELS,
+    COLOR_READBACK_MODELS,
+    CONF_DEVICES,
     CONF_TARGET_PORT_DEFAULT,
     CONNECTION_BLUETOOTH,
     CONNECTION_OFFLINE,
@@ -80,6 +89,41 @@ class CasaLopesGoveeController(GoveeController):
         """Initialize the controller."""
         super().__init__(*args, **kwargs)
         self.scan_info: dict[str, dict[str, str]] = {}
+        self._status_waiters: dict[str, list[asyncio.Future[State]]] = {}
+
+    @override
+    async def _handle_status_update_response(self, message, addr, protocol) -> None:
+        await super()._handle_status_update_response(message, addr, protocol)
+        # Hand the state the light itself reported to whoever asked for it. The
+        # device object cannot be used for this: it also holds assumed state.
+        if device := self.get_device_by_ip(addr[0]):
+            state: State = {
+                FIELD_ON: message.is_on,
+                FIELD_BRIGHTNESS: message.brightness,
+                FIELD_RGB: tuple(message.color),
+                FIELD_KELVIN: message.color_temperature,
+            }
+            for waiter in self._status_waiters.pop(device.fingerprint, []):
+                if not waiter.done():
+                    waiter.set_result(state)
+
+    async def async_read_status(
+        self, device: GoveeDevice, timeout: float
+    ) -> State | None:
+        """Ask one light for its status; return what it reports, or None."""
+
+        waiter: asyncio.Future[State] = self._loop.create_future()
+        self._status_waiters.setdefault(device.fingerprint, []).append(waiter)
+        self._send_update_message(device)
+        try:
+            async with asyncio.timeout(timeout):
+                return await waiter
+        except TimeoutError:
+            return None
+        finally:
+            waiters = self._status_waiters.get(device.fingerprint, [])
+            if waiter in waiters:
+                waiters.remove(waiter)
 
     @override
     async def _handle_scan_response(self, message, addr, protocol) -> None:
@@ -134,6 +178,14 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
         # Last state each light reported over Bluetooth, used while it is off Wi-Fi.
         self._bluetooth_state: dict[str, dict[str, bool | int]] = {}
         self._bluetooth_locks: dict[str, asyncio.Lock] = {}
+        # Every light seen before is scanned at its own address from the start.
+        self._known_ips: dict[str, str] = dict(config_entry.data.get(CONF_DEVICES, {}))
+        for ip in self._known_ips.values():
+            self._controller.add_device_to_discovery_queue(ip)
+        self._confirmer = CommandConfirmer(
+            self._controller.async_read_status, self._async_resend
+        )
+        self._confirm_tasks: dict[str, asyncio.Task[None]] = {}
 
     async def start(self) -> None:
         """Start the Govee coordinator."""
@@ -156,7 +208,16 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
     def _async_device_discovered(self, device: GoveeDevice, is_new: bool) -> bool:
         """Tell every platform about a new device; always accept the device."""
 
+        if self._known_ips.get(device.fingerprint) != device.ip:
+            self._known_ips[device.fingerprint] = device.ip
+            self.hass.config_entries.async_update_entry(
+                self.config_entry,
+                data={**self.config_entry.data, CONF_DEVICES: dict(self._known_ips)},
+            )
         if is_new:
+            # Queued before the library registers it, so it is scanned directly
+            # from now on, not only after the next restart.
+            self._controller.add_device_to_discovery_queue(device.ip)
             for listener in self._discovery_listeners:
                 listener(device)
             # Ask for status once the library has registered the device, so the
@@ -275,31 +336,93 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
         await self.async_wait_rebind()
         await async_cleanup_controller(self._controller)
 
-    # Transport rule for every command: a light that answered on the LAN within
-    # DEVICE_TIMEOUT is driven over the LAN, any other light over Bluetooth.
+    # Transport rule for every command: the LAN, except for a light that has
+    # not answered on the LAN within DEVICE_TIMEOUT and is one of the models
+    # that obey Bluetooth. Every LAN command is then confirmed against the
+    # status the light reports and sent again if the light did not act on it.
+
+    def _over_bluetooth(self, device: GoveeDevice) -> bool:
+        """Return True if a command to this light goes over Bluetooth."""
+
+        return not self.lan_reachable(device) and self.bluetooth_controllable(device)
+
+    @callback
+    def _async_confirm_soon(self, device: GoveeDevice) -> None:
+        """Start confirming a light's commands, unless that is already running."""
+
+        task = self._confirm_tasks.get(device.fingerprint)
+        if task is not None and not task.done():
+            return
+        self._confirm_tasks[device.fingerprint] = (
+            self.config_entry.async_create_background_task(
+                self.hass,
+                self._async_confirm(device),
+                name=f"Casa Lopes Govee confirm {device.fingerprint}",
+            )
+        )
+
+    async def _async_confirm(self, device: GoveeDevice) -> None:
+        """Confirm a light's commands in the background; nothing waits on this."""
+
+        await self._confirmer.async_run(
+            device.fingerprint, device, f"Govee {device.sku} at {device.ip}"
+        )
+        # The device object now holds what the light reported.
+        self.async_update_listeners()
+
+    async def _async_resend(self, device: GoveeDevice, missing: State) -> None:
+        """Send again the commands a light did not confirm."""
+
+        if FIELD_BRIGHTNESS in missing:
+            await device.set_brightness(missing[FIELD_BRIGHTNESS])
+        if FIELD_RGB in missing:
+            await device.set_rgb_color(*missing[FIELD_RGB])
+        if FIELD_KELVIN in missing:
+            await device.set_temperature(missing[FIELD_KELVIN])
+        if FIELD_ON in missing:
+            if missing[FIELD_ON]:
+                await device.turn_on()
+            else:
+                await device.turn_off()
 
     async def turn_on(self, device: GoveeDevice) -> None:
         """Turn on the light."""
-        if self.lan_reachable(device):
-            await device.turn_on()
-        else:
+        if self._over_bluetooth(device):
             await self.async_bluetooth_power(device, True)
+            return
+        await device.turn_on()
+        self._confirmer.expect(device.fingerprint, **{FIELD_ON: True})
+        self._async_confirm_soon(device)
 
     async def turn_off(self, device: GoveeDevice) -> None:
         """Turn off the light."""
-        if self.lan_reachable(device):
-            await device.turn_off()
-        else:
+        if self._over_bluetooth(device):
             await self.async_bluetooth_power(device, False)
+            return
+        await device.turn_off()
+        # Only the power state is checked on an off light: sending brightness
+        # or color to it again would switch it back on.
+        self._confirmer.forget(
+            device.fingerprint, FIELD_BRIGHTNESS, FIELD_RGB, FIELD_KELVIN
+        )
+        self._confirmer.expect(device.fingerprint, **{FIELD_ON: False})
+        self._async_confirm_soon(device)
 
-    async def set_brightness(self, device: GoveeDevice, brightness: int) -> None:
-        """Set light brightness."""
-        if self.lan_reachable(device):
-            await device.set_brightness(brightness)
-        else:
+    async def set_brightness(
+        self, device: GoveeDevice, brightness: int, *, confirm: bool = True
+    ) -> None:
+        """Set light brightness; the steps inside a fade are sent unconfirmed."""
+        if self._over_bluetooth(device):
             await self.async_bluetooth_send(
                 device, [ble.brightness_frame(brightness)], {"brightness": brightness}
             )
+            return
+        await device.set_brightness(brightness)
+        if not confirm:
+            self._confirmer.forget(device.fingerprint, FIELD_BRIGHTNESS)
+            return
+        self._confirmer.expect(device.fingerprint, **{FIELD_BRIGHTNESS: brightness})
+        self._async_confirm_soon(device)
 
     async def set_rgb_color(
         self, device: GoveeDevice, red: int, green: int, blue: int
@@ -307,16 +430,24 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
         """Set light RGB color."""
         self._require_lan(device, "color")
         await device.set_rgb_color(red, green, blue)
+        if device.sku in COLOR_READBACK_MODELS:
+            self._confirmer.expect(device.fingerprint, **{FIELD_RGB: (red, green, blue)})
+            self._async_confirm_soon(device)
 
     async def set_temperature(self, device: GoveeDevice, temperature: int) -> None:
         """Set light color in kelvin."""
         self._require_lan(device, "color temperature")
         await device.set_temperature(temperature)
+        if device.sku in COLOR_READBACK_MODELS:
+            self._confirmer.expect(device.fingerprint, **{FIELD_KELVIN: temperature})
+            self._async_confirm_soon(device)
 
     async def set_scene(self, device: GoveeDevice, scene: str) -> None:
         """Set light scene."""
         self._require_lan(device, "scenes")
         await device.set_scene(scene)
+        # A scene drives the colors itself; an earlier color must not be re-sent.
+        self._confirmer.forget(device.fingerprint, FIELD_RGB, FIELD_KELVIN)
 
     @property
     def devices(self) -> list[GoveeDevice]:

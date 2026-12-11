@@ -219,7 +219,9 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
                 fade_plan = plan_fade(start_pct, end_pct, transition)
                 if fade_plan and not was_on:
                     # Start dark, so the light does not flash at its old level.
-                    await self.coordinator.set_brightness(self._device, start_pct)
+                    await self.coordinator.set_brightness(
+                        self._device, start_pct, confirm=False
+                    )
 
         if not fade_plan and target_pct is not None:
             await self.coordinator.set_brightness(self._device, target_pct)
@@ -326,9 +328,12 @@ class GoveeLight(CoordinatorEntity[GoveeLocalApiCoordinator], LightEntity):
         self, plan: list[tuple[float, int]], then_off: bool
     ) -> None:
         """Send the brightness steps of a fade, then switch off if asked."""
-        for delay, brightness_pct in plan:
+        for step, (delay, brightness_pct) in enumerate(plan, start=1):
             await asyncio.sleep(delay)
-            await self.coordinator.set_brightness(self._device, brightness_pct)
+            # Only the level the fade ends on is confirmed with the light.
+            await self.coordinator.set_brightness(
+                self._device, brightness_pct, confirm=step == len(plan)
+            )
             self.async_write_ha_state()
         if then_off:
             await self.coordinator.turn_off(self._device)
