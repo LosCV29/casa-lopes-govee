@@ -110,6 +110,15 @@ class GoveeBluetoothCoordinator(DataUpdateCoordinator[None]):
             FIELD_BRIGHTNESS, brightness, confirm=confirm
         )
 
+    async def set_color(
+        self,
+        device: GoveeLight,
+        rgb: tuple[int, int, int],
+        kelvin: int | None = None,
+    ) -> None:
+        """Set a color, or a white of ``kelvin`` that looks like ``rgb``."""
+        await self._sessions[device.fingerprint].async_set_color(rgb, kelvin)
+
     async def async_refresh_status(self, device: GoveeLight) -> None:
         """Ask one light for its state now."""
         await self._sessions[device.fingerprint].async_query()

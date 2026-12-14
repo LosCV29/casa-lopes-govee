@@ -86,6 +86,8 @@ class SimulatedLight:
                 self._reply(ble.frame(0xEE, 0x30, 0x01, value), self.key)
             elif what == 0x04:
                 self.brightness = value
+            elif what == 0x05:
+                self.color = plain[2:14]
             self._reply(ble.frame(0x33, what), self.key)
 
 
@@ -180,6 +182,22 @@ async def check(sku: str) -> None:
     await expect_error(rig.session.async_set("on", False), "did not confirm")
     assert rig.light.on is True, "state must stay what the light reports"
     rig.sim.ignore_commands = False
+
+    # 5b. Color: sent in the model's layout and acknowledged, or it raises.
+    if rig.light.color_layout:
+        await rig.session.async_set_color((255, 0, 0))
+        assert rig.light.rgb == (255, 0, 0) and rig.light.kelvin is None
+        assert rig.sim.color.hex() == "1501ff0000000000000007" + "00", rig.sim.color.hex()
+        await rig.session.async_set_color((255, 200, 150), 2700)
+        assert rig.light.rgb is None and rig.light.kelvin == 2700
+        assert rig.sim.color.hex() == "1501ffffff0a8cffc8960700", rig.sim.color.hex()
+        rig.sim.ignore_commands = True
+        await expect_error(rig.session.async_set_color((0, 0, 255)), "did not acknowledge")
+        assert rig.light.kelvin == 2700, "state must stay at the last acknowledged color"
+        rig.sim.ignore_commands = False
+        print("  ok: color and white acknowledged")
+    else:
+        await expect_error(rig.session.async_set_color((255, 0, 0)), "does not take color")
 
     # 6. A dropped link is reported and reopened, with a new session key.
     first = rig.sim

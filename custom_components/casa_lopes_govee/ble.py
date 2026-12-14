@@ -29,6 +29,8 @@ from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
+from .const import COLOR_LAYOUT_SEGMENTS, COLOR_LAYOUT_WHOLE
+
 WRITE_UUID = "00010203-0405-0607-0809-0a0b0c0d2b11"
 NOTIFY_UUID = "00010203-0405-0607-0809-0a0b0c0d2b10"
 
@@ -38,6 +40,9 @@ _HANDSHAKE = 0xE7
 _PUSH = 0xEE
 _POWER = 0x01
 _BRIGHTNESS = 0x04
+_COLOR = 0x05
+_COLOR_WHOLE = 0x0D
+_COLOR_SEGMENTS = 0x15
 _FIRMWARE = 0x06
 
 # The key every light uses for the two handshake frames.
@@ -79,6 +84,54 @@ def power_frame(on: bool) -> bytes:
 def brightness_frame(brightness_pct: int) -> bytes:
     """Frame that sets brightness, in percent."""
     return frame(_COMMAND, _BRIGHTNESS, max(1, min(100, brightness_pct)))
+
+
+def color_frame(
+    layout: str,
+    rgb: tuple[int, int, int],
+    kelvin: int = 0,
+    segment_mask: int = 0,
+) -> bytes:
+    """Build a color frame, or a white frame when ``kelvin`` is given.
+
+    For white, ``rgb`` is the color that temperature looks like; the Govee app
+    sends both. Two layouts exist, by model:
+
+    whole     33 05 0d R G B                    color
+              33 05 0d R G B Kh Kl R G B        white
+    segments  33 05 15 01 R G B 00 00 00 00 00 Ml Mh      color
+              33 05 15 01 ff ff ff Kh Kl R G B Ml Mh      white
+
+    M is the segment mask, one bit per segment.
+    """
+    red, green, blue = (max(0, min(255, int(value))) for value in rgb)
+    kelvin_bytes = (kelvin >> 8 & 0xFF, kelvin & 0xFF)
+    if layout == COLOR_LAYOUT_WHOLE:
+        if not kelvin:
+            return frame(_COMMAND, _COLOR, _COLOR_WHOLE, red, green, blue)
+        return frame(
+            _COMMAND, _COLOR, _COLOR_WHOLE,
+            red, green, blue, *kelvin_bytes, red, green, blue,
+        )  # fmt: skip
+    if layout == COLOR_LAYOUT_SEGMENTS:
+        mask = (segment_mask & 0xFF, segment_mask >> 8 & 0xFF)
+        if not kelvin:
+            return frame(
+                _COMMAND, _COLOR, _COLOR_SEGMENTS, 0x01,
+                red, green, blue, 0, 0, 0, 0, 0, *mask,
+            )  # fmt: skip
+        return frame(
+            _COMMAND, _COLOR, _COLOR_SEGMENTS, 0x01,
+            0xFF, 0xFF, 0xFF, *kelvin_bytes, red, green, blue, *mask,
+        )  # fmt: skip
+    raise ValueError(f"Unknown color layout: {layout}")
+
+
+def acknowledged(reply: bytes) -> int | None:
+    """Return the command a light acknowledges with ``33 <command>``, if any."""
+    if len(reply) == 20 and reply[0] == _COMMAND:
+        return reply[1]
+    return None
 
 
 QUERY_POWER = frame(_QUERY, _POWER)

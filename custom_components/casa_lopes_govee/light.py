@@ -6,16 +6,20 @@ from typing import Any, override
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP_KELVIN,
+    ATTR_RGB_COLOR,
     ATTR_TRANSITION,
     ColorMode,
     LightEntity,
     LightEntityFeature,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import color as color_util
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import TRANSITION_OFF, TRANSITION_ON
+from .const import MAX_KELVIN, MIN_KELVIN, TRANSITION_OFF, TRANSITION_ON
 from .coordinator import GoveeBluetoothCoordinator, GoveeConfigEntry
 from .entity import govee_device_info
 from .fade import MIN_BRIGHTNESS_PCT, ha_to_pct, plan_fade
@@ -37,14 +41,16 @@ async def async_setup_entry(
     )
 
 
-class GoveeLight(CoordinatorEntity[GoveeBluetoothCoordinator], LightEntity):
+class GoveeLight(
+    CoordinatorEntity[GoveeBluetoothCoordinator], LightEntity, RestoreEntity
+):
     """A Govee light driven over a held Bluetooth connection."""
 
     _attr_translation_key = "govee_light"
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_color_mode = ColorMode.BRIGHTNESS
-    _attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+    _attr_min_color_temp_kelvin = MIN_KELVIN
+    _attr_max_color_temp_kelvin = MAX_KELVIN
     # There is no fade command, so transitions are stepped by this entity.
     _attr_supported_features = LightEntityFeature.TRANSITION
     # Running software fade, and the brightness a fade-in is heading for.
@@ -61,6 +67,46 @@ class GoveeLight(CoordinatorEntity[GoveeBluetoothCoordinator], LightEntity):
         self._device = device
         self._attr_unique_id = device.fingerprint
         self._attr_device_info = govee_device_info(device)
+        # Models with no known color frames are brightness only.
+        self._attr_supported_color_modes = (
+            {ColorMode.RGB, ColorMode.COLOR_TEMP}
+            if device.color_layout
+            else {ColorMode.BRIGHTNESS}
+        )
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Take the color back from the last state; the light does not report it."""
+        await super().async_added_to_hass()
+        device = self._device
+        if not device.color_layout or device.rgb or device.kelvin:
+            return
+        if (last := await self.async_get_last_state()) is None:
+            return
+        if last.attributes.get("color_mode") == ColorMode.COLOR_TEMP:
+            device.kelvin = last.attributes.get(ATTR_COLOR_TEMP_KELVIN)
+        elif rgb := last.attributes.get(ATTR_RGB_COLOR):
+            device.rgb = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+
+    @property
+    @override
+    def color_mode(self) -> ColorMode:
+        """Return the mode of the color last set from here."""
+        if not self._device.color_layout:
+            return ColorMode.BRIGHTNESS
+        return ColorMode.COLOR_TEMP if self._device.kelvin else ColorMode.RGB
+
+    @property
+    @override
+    def rgb_color(self) -> tuple[int, int, int] | None:
+        """Return the color last set from here."""
+        return self._device.rgb
+
+    @property
+    @override
+    def color_temp_kelvin(self) -> int | None:
+        """Return the white temperature last set from here."""
+        return self._device.kelvin
 
     @property
     @override
@@ -122,6 +168,16 @@ class GoveeLight(CoordinatorEntity[GoveeBluetoothCoordinator], LightEntity):
 
         if not self.is_on or not kwargs:
             await self.coordinator.turn_on(self._device)
+
+        if ATTR_RGB_COLOR in kwargs:
+            red, green, blue = kwargs[ATTR_RGB_COLOR]
+            await self.coordinator.set_color(self._device, (red, green, blue))
+        elif ATTR_COLOR_TEMP_KELVIN in kwargs:
+            kelvin = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            red, green, blue = color_util.color_temperature_to_rgb(kelvin)
+            await self.coordinator.set_color(
+                self._device, (round(red), round(green), round(blue)), kelvin
+            )
 
         self._resume_brightness_pct = None
         if fade_plan:

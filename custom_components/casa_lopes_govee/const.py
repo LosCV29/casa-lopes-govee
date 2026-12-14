@@ -27,6 +27,19 @@ BLUETOOTH_ENCRYPTED_MODELS = frozenset({"H706A", "H7087", "H70B6"})
 # hardware), the rest use the sealed session.
 BLUETOOTH_CONTROL_MODELS = frozenset({"H61E6"}) | BLUETOOTH_ENCRYPTED_MODELS
 
+# How each model that takes color wants its color frame laid out (see ble.py).
+# Taken from captures of the Govee app; a model not listed is brightness only.
+COLOR_LAYOUT_WHOLE = "whole"
+COLOR_LAYOUT_SEGMENTS = "segments"
+BLUETOOTH_COLOR_LAYOUTS = {
+    "H70B6": COLOR_LAYOUT_WHOLE,
+    "H7087": COLOR_LAYOUT_SEGMENTS,
+}
+# Segment mask per model with the segments layout: one bit per segment.
+SEGMENT_MASKS = {"H7087": 0x0007}
+MIN_KELVIN = 2000
+MAX_KELVIN = 9000
+
 # Identify: how many times the light blinks, and seconds between its switches.
 IDENTIFY_BLINKS = 2
 IDENTIFY_INTERVAL = 0.8

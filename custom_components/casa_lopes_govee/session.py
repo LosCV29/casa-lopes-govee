@@ -26,7 +26,11 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from . import ble
-from .const import BLUETOOTH_ENCRYPTED_MODELS
+from .const import (
+    BLUETOOTH_COLOR_LAYOUTS,
+    BLUETOOTH_ENCRYPTED_MODELS,
+    SEGMENT_MASKS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +59,10 @@ class GoveeLight:
     on: bool | None = None
     # Brightness in percent, 1 to 100.
     brightness: int | None = None
+    # Color last set from here. The light is not asked for it, so a change made
+    # in the Govee app does not show. Exactly one of the two is set, or neither.
+    rgb: tuple[int, int, int] | None = None
+    kelvin: int | None = None
     firmware: str | None = None
     last_seen: datetime | None = None
     connected: bool = False
@@ -68,6 +76,11 @@ class GoveeLight:
     def encrypted(self) -> bool:
         """True if this model wants every frame sealed with a session key."""
         return self.sku in BLUETOOTH_ENCRYPTED_MODELS
+
+    @property
+    def color_layout(self) -> str | None:
+        """How this model wants color frames laid out; None if it takes none."""
+        return BLUETOOTH_COLOR_LAYOUTS.get(self.sku)
 
     @property
     def name(self) -> str:
@@ -91,6 +104,7 @@ class LightSession:
         self._lost = asyncio.Event()
         self._frame_seen = asyncio.Event()
         self._power_known = asyncio.Event()
+        self._acknowledged: asyncio.Queue[int] = asyncio.Queue()
         self._write_lock = asyncio.Lock()
         self._last_frame = 0.0
         self._task: asyncio.Task[None] | None = None
@@ -210,6 +224,8 @@ class LightSession:
             setattr(light, field, value)
             if field == FIELD_ON:
                 self._power_known.set()
+        if (command := ble.acknowledged(frame)) is not None:
+            self._acknowledged.put_nowait(command)
         if firmware := ble.parse_firmware(frame):
             light.firmware = firmware
         # To the minute, so a healthy light does not write a new state every beat.
@@ -295,3 +311,32 @@ class LightSession:
                     await self._frame_seen.wait()
             if getattr(self.light, field) == value:
                 return
+
+    async def async_set_color(
+        self, rgb: tuple[int, int, int], kelvin: int | None = None
+    ) -> None:
+        """Set a color, or a white of ``kelvin`` that looks like ``rgb``.
+
+        The light does not report its color, so the check is its
+        acknowledgement of the command. No acknowledgement raises.
+        """
+        layout = self.light.color_layout
+        if layout is None:
+            raise HomeAssistantError(f"{self.light.name} does not take color commands")
+        command = ble.color_frame(
+            layout, rgb, kelvin or 0, SEGMENT_MASKS.get(self.light.sku, 0)
+        )
+        while not self._acknowledged.empty():
+            self._acknowledged.get_nowait()
+        await self._async_write(command)
+        try:
+            async with asyncio.timeout(CONFIRM_WAIT):
+                while await self._acknowledged.get() != command[1]:
+                    pass
+        except TimeoutError as err:
+            raise HomeAssistantError(
+                f"{self.light.name} did not acknowledge the color command"
+            ) from err
+        self.light.rgb = None if kelvin else rgb
+        self.light.kelvin = kelvin
+        self._on_change()

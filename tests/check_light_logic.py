@@ -93,6 +93,10 @@ class FakeCoordinator:
         self.calls.append(("off",))
         device.on = False
 
+    async def set_color(self, device, rgb, kelvin=None):
+        self.calls.append(("color", rgb, kelvin))
+        device.rgb, device.kelvin = (None if kelvin else rgb), kelvin
+
     async def set_brightness(self, device, brightness, *, confirm=True):
         self.calls.append(("brightness", brightness))
         self.confirmed.append(confirm)
@@ -115,8 +119,8 @@ async def finish_fade(light: GoveeLight) -> None:
 async def main() -> None:
     light, coordinator, device = make_light()
     assert light.supported_features == LightEntityFeature.TRANSITION
-    assert light.supported_color_modes == {ColorMode.BRIGHTNESS}
-    assert light.color_mode == ColorMode.BRIGHTNESS
+    assert light.supported_color_modes == {ColorMode.RGB, ColorMode.COLOR_TEMP}
+    assert light.color_mode == ColorMode.RGB and light.rgb_color is None
     assert light.unique_id == device.fingerprint
     assert light.device_info.identifiers == {("casa_lopes_govee", device.fingerprint)}
 
@@ -297,6 +301,46 @@ async def main() -> None:
     assert not any(uid.endswith(REMOVED_ENTITY_SUFFIXES) for uid in kept), kept
     assert f"{device.fingerprint}_wifi_firmware".endswith(REMOVED_ENTITY_SUFFIXES)
     print("16 entities:", sorted(values), "+ connectivity, 2 buttons, numbers")
+
+    # 17. Color frames match what the Govee app sent in the capture.
+    whole, segments = "whole", "segments"
+    captured = [  # (frame built here, start of the captured frame, its last byte)
+        (ble.color_frame(whole, (255, 0, 0)), "33050dff0000", 0xC4),
+        (ble.color_frame(whole, (255, 127, 0)), "33050dff7f00", 0xBB),
+        (ble.color_frame(whole, (0, 0, 255)), "33050d0000ff", 0xC4),
+        (ble.color_frame(whole, (0xD9, 0xE1, 0xFF), 9000), "33050dd9e1ff2328d9e1ff", 0x30),
+        (ble.color_frame(segments, (255, 0, 0), 0, 7), "33051501ff00000000000000070000", 0xDA),
+        (ble.color_frame(segments, (0, 0, 255), 0, 7), "330515010000ff0000000000070000", 0xDA),
+        (ble.color_frame(segments, (255, 255, 255), 0, 7), "33051501ffffff0000000000070000", 0xDA),
+    ]
+    for built, start, last in captured:
+        expected = bytes.fromhex(start).ljust(19, b"\x00") + bytes([last])
+        assert built == expected, (built.hex(), expected.hex())
+    white = ble.color_frame(segments, (255, 200, 150), 2700, 7)
+    assert white[:14].hex() == "33051501ffffff0a8cffc8960700" and ble.checksum_ok(white)
+    assert ble.acknowledged(ble.frame(0x33, 0x05)) == 0x05
+    assert ble.acknowledged(ble.frame(0xAA, 0x05)) is None
+
+    # 18. Color and white calls on the light; a model without color frames
+    #     stays brightness only.
+    light, coordinator, device = make_light()
+    device.on = True
+    await light.async_turn_on(rgb_color=(255, 0, 0))
+    assert coordinator.calls == [("color", (255, 0, 0), None)], coordinator.calls
+    assert light.color_mode == ColorMode.RGB and light.rgb_color == (255, 0, 0)
+    await light.async_turn_on(color_temp_kelvin=3000)
+    assert coordinator.calls[-1][0] == "color" and coordinator.calls[-1][2] == 3000
+    assert light.color_mode == ColorMode.COLOR_TEMP and light.color_temp_kelvin == 3000
+    assert light.rgb_color is None
+    device.on = False
+    coordinator.calls.clear()
+    await light.async_turn_on(rgb_color=(0, 255, 0), brightness=255)
+    assert coordinator.calls == [("brightness", 100), ("on",), ("color", (0, 255, 0), None)], coordinator.calls
+    plain = Light(fingerprint="AA:BB:CC:DD:EE:FF:00:12", sku="H61E6", on=True, brightness=100, connected=True)
+    strip = GoveeLight(FakeCoordinator(), plain)
+    assert strip.supported_color_modes == {ColorMode.BRIGHTNESS}
+    assert strip.color_mode == ColorMode.BRIGHTNESS
+    print("17-18 color frames and color calls pass")
 
     print("ALL LIGHT LOGIC CHECKS PASS")
 

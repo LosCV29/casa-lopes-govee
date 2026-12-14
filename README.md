@@ -21,6 +21,7 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 | 0.5.0 | Adds connectivity, last seen, response time, commands re-sent and hardware version sensors, refresh and identify buttons, a scene dropdown and a turn-on brightness number. |
 | 0.6.0 | Bluetooth path now works on the H706A, H7087 and H70B6, which want a sealed session. |
 | 0.7.0 | Bluetooth only. One held connection per light. The LAN code, UDP port 4002 and the `govee-local-api` library are gone. Lights are brightness only. |
+| 0.8.0 | Color and white temperature on the H7087 and H70B6. |
 
 ## How it works
 
@@ -34,7 +35,8 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 - **Every command is read back.** After a power or brightness command the light
   is asked for its state; if it does not report the new value within 2 seconds
   the action raises an error. The steps inside a fade are not read back, only
-  the level the fade ends on.
+  the level the fade ends on. Color commands are checked by the light's
+  acknowledgement.
 - **A light is unavailable while its link is down**, and becomes available once
   it has reported its power state.
 - **Each light uses one connection slot** on the adapter or proxy that holds its
@@ -43,16 +45,18 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 
 ## Supported models
 
-| Model | Frames |
-| --- | --- |
-| H61E6 | plain |
-| H706A, H7087, H70B6 | sealed session |
+| Model | Frames | Color |
+| --- | --- | --- |
+| H61E6 | plain | no |
+| H706A | sealed session | no |
+| H7087 | sealed session | yes, segments layout |
+| H70B6 | sealed session | yes, whole layout |
 
 ## Entities per light
 
 | Entity | What it is |
 | --- | --- |
-| Light | On, off, brightness, and transitions stepped by the integration |
+| Light | On, off, brightness, transitions stepped by the integration, and color and white temperature on models with known color frames |
 | Connectivity (binary sensor) | On while the Bluetooth link is up |
 | Connection (sensor) | `bluetooth` or `offline` |
 | Bluetooth firmware (sensor) | Version the light reports |
@@ -70,6 +74,11 @@ answers on `…2b10`. The light's Bluetooth address is the last 6 bytes of its
 8-byte id.
 
 - `33 01 00/01` power, `33 04 <1-100>` brightness
+- `33 05 0d R G B` color, whole layout; white is `33 05 0d R G B Kh Kl R G B`,
+  where R G B is what that temperature looks like
+- `33 05 15 01 R G B 00 00 00 00 00 Ml Mh` color, segments layout, M being a
+  mask with one bit per segment; white is `33 05 15 01 ff ff ff Kh Kl R G B Ml Mh`
+- `33 <command>` sent by the light to acknowledge a command
 - `aa 01` power query, `aa 04` brightness query, `aa 06` firmware query
 - `ee 30 01 <on>` sent by the light when its power changes
 
@@ -110,8 +119,13 @@ command the light ignores, a dropped link, a silent light, out of range, stop.
 
 ## Known limits
 
-- **No color, color temperature, scenes or effects.** Only power and brightness
-  frames are known. A call that carries a color still sets power and brightness.
+- **No scenes or effects**, and no color on the H61E6 and H706A: their frames
+  are not known. A call that carries a color still sets power and brightness
+  on those.
+- **Color is not read back.** A color command is checked by the light's
+  acknowledgement, and the color shown is the last one sent from Home
+  Assistant. A color set in the Govee app does not show.
+- White on the H7087 is built from the color frame's layout, not from a capture.
 - **A light needs an adapter or proxy in range with a free connection slot.**
 - **No way to add a light from the UI** (see Adding a light).
 - No firmware "update available" entity. That information is cloud only.
