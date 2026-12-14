@@ -1,10 +1,10 @@
-"""Offline check of the light's transition logic against real Home Assistant classes.
+"""Offline check of the light's logic against real Home Assistant classes.
 
-Run with a Python that has Home Assistant and govee-local-api installed:
+Run with a Python that has Home Assistant installed:
 
     python tests/check_light_logic.py <folder that contains casa_lopes_govee>
 
-It uses a fake device and coordinator, so nothing is sent on the network.
+It uses a fake light and coordinator, so nothing is sent over Bluetooth.
 """
 
 import asyncio
@@ -13,39 +13,31 @@ import sys
 
 sys.path.insert(0, sys.argv[1])
 
-from govee_local_api.light_capabilities import GOVEE_LIGHT_CAPABILITIES  # noqa: E402
+from homeassistant.components.light import ColorMode, LightEntityFeature  # noqa: E402
 
-from homeassistant.components.light import LightEntityFeature  # noqa: E402
-
-from casa_lopes_govee import (  # noqa: E402, F401
-    binary_sensor,
-    ble,
-    button,
-    number,
-    select,
-    sensor,
+from casa_lopes_govee import binary_sensor, ble, button, number, sensor  # noqa: E402
+from casa_lopes_govee.const import (  # noqa: E402
+    BLUETOOTH_CONTROL_MODELS,
+    BLUETOOTH_ENCRYPTED_MODELS,
+    CONNECTIONS,
+    REMOVED_ENTITY_SUFFIXES,
+    TRANSITION_OFF,
+    TRANSITION_ON,
 )
-from casa_lopes_govee.const import TRANSITION_OFF, TRANSITION_ON  # noqa: E402
-from casa_lopes_govee.coordinator import CasaLopesGoveeController  # noqa: E402
 from casa_lopes_govee.light import GoveeLight  # noqa: E402
+from casa_lopes_govee.session import GoveeLight as Light  # noqa: E402
 
 
-class FakeDevice:
-    sku = "H7087"
-    fingerprint = "AA:BB:CC:DD:EE:FF:00:11"
-    ip = "192.0.2.10"
-    capabilities = GOVEE_LIGHT_CAPABILITIES["H7087"]
-    temperature_range = capabilities.temperature_range
-    rgb_color = (0, 0, 0)
-    temperature_color = 6000
-
-    def __init__(self) -> None:
-        self.on = False
-        self.brightness = 100
-        self.lastseen = datetime.now(timezone.utc)
-
-    def set_update_callback(self, callback):
-        return None
+def FakeDevice() -> Light:
+    return Light(
+        fingerprint="AA:BB:CC:DD:EE:FF:00:11",
+        sku="H7087",
+        on=False,
+        brightness=100,
+        firmware="1.00.23",
+        last_seen=datetime.now(timezone.utc).replace(second=0, microsecond=0),
+        connected=True,
+    )
 
 
 class FakeEntry:
@@ -54,7 +46,7 @@ class FakeEntry:
 
 
 class FakeCoordinator:
-    """Records every command and applies it to the fake device."""
+    """Records every command and applies it to the fake light."""
 
     last_update_success = True
 
@@ -64,29 +56,19 @@ class FakeCoordinator:
         self.config_entry = FakeEntry()
         self.defaults = {TRANSITION_ON: 0.0, TRANSITION_OFF: 0.0}
         self.turn_on_pct = 0
-        self.scene: str | None = None
         self.pressed: list[str] = []
 
     def turn_on_brightness(self, device):
         return self.turn_on_pct
 
-    def async_set_active_scene(self, device, scene):
-        self.scene = scene
-
-    def active_scene(self, device):
-        return self.scene
-
     def last_seen(self, device):
-        return device.lastseen.replace(second=0, microsecond=0)
+        return device.last_seen
 
-    def response_time_ms(self, device):
-        return 90
-
-    def commands_resent(self, device):
-        return 2
+    def connected(self, device):
+        return device.connected
 
     def connection(self, device):
-        return "wifi"
+        return "bluetooth" if device.connected else "offline"
 
     async def async_refresh_status(self, device):
         self.pressed.append("refresh")
@@ -94,44 +76,14 @@ class FakeCoordinator:
     async def async_identify(self, device):
         self.pressed.append("identify")
 
-    def scan_info(self, device):
-        return {
-            "wifiVersionSoft": "1.01.09",
-            "wifiVersionHard": "1.07.00",
-            "bleVersionSoft": "1.00.23",
-            "bleVersionHard": "3.05.00",
-        }
-
-    async def set_rgb_color(self, device, red, green, blue):
-        self.calls.append(("rgb", red, green, blue))
-
-    async def set_temperature(self, device, temperature):
-        self.calls.append(("kelvin", temperature))
-
-    async def set_scene(self, device, scene):
-        self.calls.append(("scene", scene))
-
     def default_transition(self, device, direction):
         return self.defaults[direction]
 
-    lan = True
-    bluetooth = True
-
-    def lan_reachable(self, device):
-        return self.lan
-
-    def bluetooth_controllable(self, device):
-        return self.bluetooth
-
     def is_on(self, device):
-        return device.on
+        return bool(device.on)
 
     def brightness_pct(self, device):
         return device.brightness
-
-    async def async_bluetooth_power(self, device, on):
-        self.calls.append(("bluetooth_power", on))
-        device.on = on
 
     async def turn_on(self, device):
         self.calls.append(("on",))
@@ -147,7 +99,7 @@ class FakeCoordinator:
         device.brightness = brightness
 
 
-def make_light() -> tuple[GoveeLight, FakeCoordinator, FakeDevice]:
+def make_light() -> tuple[GoveeLight, FakeCoordinator, Light]:
     coordinator, device = FakeCoordinator(), FakeDevice()
     light = GoveeLight(coordinator, device)
     light.hass = object()
@@ -162,9 +114,11 @@ async def finish_fade(light: GoveeLight) -> None:
 
 async def main() -> None:
     light, coordinator, device = make_light()
-    assert light.supported_features & LightEntityFeature.TRANSITION
-    assert light.supported_features & LightEntityFeature.EFFECT
-    assert light.device_info.sw_version == "1.01.09"
+    assert light.supported_features == LightEntityFeature.TRANSITION
+    assert light.supported_color_modes == {ColorMode.BRIGHTNESS}
+    assert light.color_mode == ColorMode.BRIGHTNESS
+    assert light.unique_id == device.fingerprint
+    assert light.device_info.identifiers == {("casa_lopes_govee", device.fingerprint)}
 
     # 1. Off -> on at 100% with a transition: starts dark, fades up.
     await light.async_turn_on(brightness=255, transition=0.9)
@@ -229,36 +183,58 @@ async def main() -> None:
     await light.async_turn_off(transition=0)
     assert coordinator.calls == [("off",)], coordinator.calls
 
-    # 10. Off Wi-Fi: still available while Bluetooth hears it, and no fades.
-    coordinator.lan = False
+    # 10. Available only while the Bluetooth link is up; fades work on the link.
     assert light.available
-    coordinator.calls.clear()
-    await light.async_turn_on()
-    await light.async_turn_off(transition=5)
-    assert coordinator.calls == [("on",), ("off",)], coordinator.calls
-    coordinator.bluetooth = False
+    device.connected = False
     assert not light.available
-    coordinator.lan = coordinator.bluetooth = True
-
-    # 11. The forced Bluetooth action goes to the Bluetooth path.
-    coordinator.calls.clear()
-    await light.async_bluetooth_power(True)
-    assert coordinator.calls == [("bluetooth_power", True)]
+    device.connected = True
 
     # 12. Bluetooth frames match what was captured from a real H61E6.
     assert ble.power_frame(True).hex() == "3301010000000000000000000000000000000033"
     assert ble.power_frame(False).hex() == "3301000000000000000000000000000000000032"
     assert ble.frame(0xAA, 0x01).hex() == "aa010000000000000000000000000000000000ab"
-    assert ble.ble_address("1A:33:E8:6E:80:C6:31:26") == "E8:6E:80:C6:31:26"
+    assert ble.ble_address("1A:33:AA:BB:CC:DD:EE:FF") == "AA:BB:CC:DD:EE:FF"
     assert ble.parse_state([
         bytes.fromhex("aa010100000000000000000000000000000000aa"),
         bytes.fromhex("aa046400000000000000000000000000000000ca"),
         bytes.fromhex("ee300101010000000000000000000000000000df"),
     ]) == {"on": True, "brightness": 100}
-    print("10-12 bluetooth path checks pass")
+    assert ble.parse_state([bytes.fromhex("ee300100000000000000000000000000000000df")]) == {"on": False}
+    assert ble.parse_firmware(ble.frame(0xAA, 0x06, *b"1.00.17")) == "1.00.17"
+    assert ble.parse_firmware(ble.frame(0xAA, 0x06)) is None
+    assert ble.parse_firmware(ble.frame(0xAA, 0x01, 1)) is None
+    print("10-12 bluetooth frame checks pass")
 
-    # 9. The controller subclass keeps the scan reply's firmware fields.
-    assert "_handle_scan_response" in CasaLopesGoveeController.__dict__
+    # 12b. Sealed frames match a capture of the Govee app driving a real H7087.
+    # The light's answer to handshake frame 1 carries the session key.
+    key = ble.session_key(
+        bytes.fromhex("6b24f5253124cb4b00d76ea70507257ee4014041")
+    )
+    assert key is not None and key.hex() == "672eb21d75247003637a0e4931308cef", key
+    # Power on, power off and the brightness query, as the app sent them.
+    assert ble.seal(key, ble.power_frame(False)).hex() == (
+        "aa53e88c62a31eb958124c55c3650298ded92280"
+    )
+    assert ble.seal(key, ble.power_frame(True)).hex() == (
+        "014c5f3413f8d08adf9dad00cabfd4dcded92281"
+    )
+    assert ble.seal(key, ble.brightness_frame(100)).hex() == (
+        "3bac9b8ec386b7594f3fb26b809930ccded922e1"
+    )
+    # The light's sealed replies open to plain frames with a good checksum.
+    plain = ble.unseal(key, bytes.fromhex("4280a70e78e6f4954ffb8df3a413a2fbded92285"))
+    assert plain.hex() == "3304000000000000000000000000000000000037", plain.hex()
+    assert ble.checksum_ok(plain) and not ble.checksum_ok(plain[:-1] + b"\x00")
+    # A frame that is not a handshake answer gives no key.
+    assert ble.session_key(bytes(20)) is None
+    # Handshake frames are random but well formed, and sealing round-trips.
+    first = ble.handshake_frame(1)
+    assert first[:2] == b"\xe7\x01" and ble.checksum_ok(first)
+    assert first != ble.handshake_frame(1)
+    assert ble.unseal(key, ble.seal(key, first)) == first
+    assert BLUETOOTH_ENCRYPTED_MODELS == {"H706A", "H7087", "H70B6"}
+    assert BLUETOOTH_CONTROL_MODELS == {"H61E6", "H706A", "H7087", "H70B6"}
+    print("12b sealed bluetooth session checks pass")
 
     # 13. Only the last step of a fade is confirmed with the light.
     light, coordinator, device = make_light()
@@ -288,45 +264,39 @@ async def main() -> None:
     assert coordinator.calls == [("on",)], coordinator.calls
     print("15 turn-on brightness")
 
-    # 16. The new entities build against real Home Assistant classes and read
-    #     the right values.
+    # 16. The other entities build against real Home Assistant classes and
+    #     read the right values.
     values = {
         d.key: sensor.GoveeDiagnosticSensor(coordinator, device, d).native_value
         for d in sensor.SENSORS
     }
-    assert values["response_time"] == 90 and values["commands_resent"] == 2, values
+    assert values["connection"] == "bluetooth" and values["bluetooth_firmware"] == "1.00.23", values
     assert values["last_seen"].second == 0 and values["last_seen"].tzinfo is not None
-    assert values["wifi_hardware"] and values["bluetooth_hardware"], values
-    assert len(sensor.SENSORS) == 9, len(sensor.SENSORS)
+    assert sorted(values) == ["bluetooth_firmware", "connection", "last_seen"], values
+    assert CONNECTIONS == ["bluetooth", "offline"]
     connectivity = binary_sensor.GoveeConnectivitySensor(coordinator, device)
-    coordinator.lan = True
     assert connectivity.is_on is True
-    coordinator.lan = False
+    device.connected = False
     assert connectivity.is_on is False
-    coordinator.lan = True
-    for description in button.BUTTONS:
-        await button.GoveeButton(coordinator, device, description).async_press()
+    assert sensor.GoveeDiagnosticSensor(coordinator, device, sensor.SENSORS[0]).native_value == "offline"
+    buttons = [button.GoveeButton(coordinator, device, d) for d in button.BUTTONS]
+    assert not any(b.available for b in buttons)
+    device.connected = True
+    assert all(b.available for b in buttons)
+    for b in buttons:
+        await b.async_press()
     assert coordinator.pressed == ["refresh", "identify"], coordinator.pressed
-    scenes = select.GoveeSceneSelect(coordinator, device)
-    assert scenes.options[0] == "none" and len(scenes.options) == 1 + len(device.capabilities.scenes)
-    assert scenes.current_option == "none"
-    coordinator.scene = scenes.options[1]
-    assert scenes.current_option == scenes.options[1]
     brightness_number = number.GoveeTurnOnBrightnessNumber(coordinator, device)
     assert brightness_number.native_value == 0 and brightness_number.native_max_value == 100
-    print("16 new entities:", sorted(values), "+ connectivity, 2 buttons, scene select, turn-on brightness")
-
-    # 17. The light records its scene for the dropdown.
-    light, coordinator, device = make_light()
-    await light.async_turn_on(effect=light.effect_list[1])
-    assert coordinator.scene == light.effect_list[1], coordinator.scene
-    await light.async_turn_on(rgb_color=(255, 0, 0))
-    assert coordinator.scene is None, coordinator.scene
-    print("17 scene tracking")
-
-    # 14. A status reply reaches whoever asked, as the state the light reported.
-    assert "_handle_status_update_response" in CasaLopesGoveeController.__dict__
-    assert "async_read_status" in CasaLopesGoveeController.__dict__
+    assert brightness_number.unique_id == f"{device.fingerprint}_turn_on_brightness"
+    # Unique ids of the entities that stay must not look like removed ones.
+    kept = [light.unique_id, connectivity.unique_id, brightness_number.unique_id,
+            *(b.unique_id for b in buttons),
+            *(f"{device.fingerprint}_{d.key}" for d in sensor.SENSORS),
+            f"{device.fingerprint}_on_transition_time", f"{device.fingerprint}_off_transition_time"]
+    assert not any(uid.endswith(REMOVED_ENTITY_SUFFIXES) for uid in kept), kept
+    assert f"{device.fingerprint}_wifi_firmware".endswith(REMOVED_ENTITY_SUFFIXES)
+    print("16 entities:", sorted(values), "+ connectivity, 2 buttons, numbers")
 
     print("ALL LIGHT LOGIC CHECKS PASS")
 

@@ -1,12 +1,12 @@
 # Casa Lopes Govee
 
-A Home Assistant custom integration that controls Govee lights over the local
-network (Govee LAN API, UDP), with no cloud and no Matter pairing.
+A Home Assistant custom integration that controls Govee lights over Bluetooth
+only, with no cloud, no Wi-Fi and no Matter pairing. It works through Home
+Assistant's Bluetooth stack, so any adapter or ESPHome Bluetooth proxy in range
+of a light is used.
 
-It starts as a copy of Home Assistant's built-in `govee_light_local` integration
-(release 2026.12.1) under its own domain, `casa_lopes_govee`. The goal is to add
-the entities the built-in integration does not have, so every Govee light in the
-house can run on one local integration.
+It began as a copy of Home Assistant's built-in `govee_light_local` integration
+(Govee LAN API). Version 0.7.0 dropped the LAN side completely.
 
 ## Status
 
@@ -19,119 +19,101 @@ house can run on one local integration.
 | 0.4.0 | Direct scans of every known light, and confirmation of LAN commands with re-send. |
 | 0.4.1 | Scans every 10 seconds instead of 60, so a light with no saved address is found sooner. |
 | 0.5.0 | Adds connectivity, last seen, response time, commands re-sent and hardware version sensors, refresh and identify buttons, a scene dropdown and a turn-on brightness number. |
+| 0.6.0 | Bluetooth path now works on the H706A, H7087 and H70B6, which want a sealed session. |
+| 0.7.0 | Bluetooth only. One held connection per light. The LAN code, UDP port 4002 and the `govee-local-api` library are gone. Lights are brightness only. |
 
-## What it adds over the built-in integration
+## How it works
 
-- **Transitions.** `light.turn_on` and `light.turn_off` accept `transition`. The
-  LAN API has no fade command, so the integration sends brightness steps, never
-  closer than 0.3 s apart. A fade looks stepped, not smooth.
-- **Brightness is remembered across a fade-out.** A fade-out ends at 1% before
-  switching off. The next plain turn-on goes back to the earlier brightness.
-  This memory is lost when Home Assistant restarts.
-- **On transition time / Off transition time** (number entities, per light):
-  the transition used when a call gives none. Stored by Home Assistant.
-- **Wi-Fi firmware, Bluetooth firmware, IP address** (diagnostic sensors, per
-  light), read from the light's discovery reply.
+- **One held connection per light.** A command goes out on a link that is
+  already open and, on sealed models, already through its handshake.
+- **Heartbeat every 2 seconds** that asks the light for its power and brightness
+  in turn, so it is also the state read. A light silent for 10 seconds is
+  treated as gone.
+- **Reconnects by itself**, waiting 2 seconds at first and up to 30 seconds
+  between tries.
+- **Every command is read back.** After a power or brightness command the light
+  is asked for its state; if it does not report the new value within 2 seconds
+  the action raises an error. The steps inside a fade are not read back, only
+  the level the fade ends on.
+- **A light is unavailable while its link is down**, and becomes available once
+  it has reported its power state.
+- **Each light uses one connection slot** on the adapter or proxy that holds its
+  link, for as long as Home Assistant runs. ESPHome proxies have 3 slots unless
+  `connection_slots` is raised.
+
+## Supported models
+
+| Model | Frames |
+| --- | --- |
+| H61E6 | plain |
+| H706A, H7087, H70B6 | sealed session |
 
 ## Entities per light
 
-| Entity | Kind | Notes |
-| --- | --- | --- |
-| Light | light | Power, brightness, color, color temperature, scenes as effects, transitions |
-| Scene | select | The same scenes as the effect list; shows the scene last set through Home Assistant |
-| On / Off transition time | number | Default fade, 0 to 60 s |
-| Turn-on brightness | number | Level the light comes on at when a call gives none; 0 leaves it as it was |
-| Identify | button | Blinks the light twice and leaves it as it was |
-| Refresh status | button | Asks the light for its status now |
-| Connectivity | binary sensor | On while the light answers on the LAN |
-| Connection | sensor | wifi, bluetooth or offline |
-| Last seen | sensor | When the light last answered, to the minute |
-| Response time | sensor | Median of the last 10 status replies, to 10 ms |
-| Commands re-sent | sensor | Commands that had to be sent again since start |
-| Wi-Fi / Bluetooth firmware and hardware | sensor | From the scan reply |
-| IP address | sensor | |
+| Entity | What it is |
+| --- | --- |
+| Light | On, off, brightness, and transitions stepped by the integration |
+| Connectivity (binary sensor) | On while the Bluetooth link is up |
+| Connection (sensor) | `bluetooth` or `offline` |
+| Bluetooth firmware (sensor) | Version the light reports |
+| Last seen (sensor) | When the light last sent a frame, to the minute |
+| Refresh status (button) | Asks the light for its state now |
+| Identify (button) | Blinks the light twice and leaves it as it was |
+| On / Off transition time (number) | Default fade, used when a call gives none |
+| Turn-on brightness (number) | Level the light comes on at; 0 leaves it alone |
 
-A light does not report its scene, so a scene started in the Govee app is not
-shown. A light that is off Wi-Fi when Home Assistant starts has no entities
-until it answers once.
+## Frames
 
-## LAN reliability
+20 bytes: the command, zero padding, and an XOR checksum in the last byte.
+Written without response to `00010203-0405-0607-0809-0a0b0c0d2b11`; the light
+answers on `…2b10`. The light's Bluetooth address is the last 6 bytes of its
+8-byte id.
 
-Measured on the house network before this was built: a light answered a
-multicast scan 60 to 93% of the time, a direct scan 98% of the time, and about
-1 command in 100 (1 in 20 for one light) was lost with nothing to show for it.
+- `33 01 00/01` power, `33 04 <1-100>` brightness
+- `aa 01` power query, `aa 04` brightness query, `aa 06` firmware query
+- `ee 30 01 <on>` sent by the light when its power changes
 
-- **Direct scans.** The address of every light is saved in the config entry.
-  Each known light is scanned at its own address, so finding a light after a
-  restart does not depend on multicast. Multicast still runs and finds new
-  lights and changed addresses.
-- **Confirmed commands.** A LAN command is one UDP datagram with no
-  acknowledgement. Every command is sent at once, as before. Half a second
-  later the light is asked for its status; anything it does not report is sent
-  again, three sends in total. A light that never confirms is logged as an
-  error and the entity shows what the light reported. This runs in the
-  background, so a service call does not wait for it.
-- Power and brightness are confirmed on every model. Color and color
-  temperature are confirmed on the models whose status is known to report them
-  exactly (`COLOR_READBACK_MODELS`, the H61E6 so far). Scenes cannot be read
-  back and are not confirmed. The steps inside a fade are not confirmed; the
-  level it ends on is.
+## Sealed session (H706A, H7087, H70B6)
 
-None of this helps a light that has dropped off Wi-Fi: see Known limits.
+Worked out from a Bluetooth capture of the Govee app, then confirmed on real
+lights. Frames are still the usual 20 bytes on the same two characteristics.
 
-## Bluetooth path
+1. Write `e7 01` + 17 random bytes + checksum, sealed with the fixed key
+   `MakingLifeSmarte`. The light answers `e7 01` + a 16-byte session key.
+2. Write `e7 02` + 17 random bytes + checksum, sealed with the fixed key. The
+   light answers `e7 02`. It does not check what this frame carries.
+3. Every later frame, both ways, is sealed with the session key.
 
-Govee lights keep advertising over Bluetooth after they fall off Wi-Fi, and they
-accept plain power and brightness commands there (no pairing). Home Assistant's
-Bluetooth adapters and proxies are used, so a light only needs to be in range of
-one of them. The light's Bluetooth address is the last 6 bytes of its LAN id.
+Sealing: AES-128-ECB over bytes 0 to 15, RC4 over bytes 16 to 19, same key. The
+session key is new on every connection. The commands inside are the plain ones
+(`33 01 00/01` power, `33 04 <percent>` brightness, `aa 01` / `aa 04` queries).
 
-- **Rule:** a light that answered on the LAN within 90 seconds is driven over the
-  LAN. Any other light is driven over Bluetooth. There is no retry on the other path.
-- **Over Bluetooth:** on, off and brightness. Color, color temperature and scenes
-  raise an error, and transitions are skipped.
-- **Availability:** a light is available while it is on Wi-Fi or heard over Bluetooth.
-- **Connection sensor** (per light): Wi-Fi, Bluetooth or Offline.
-- **`casa_lopes_govee.bluetooth_power`** (action, `on: true/false`): switches a
-  light over Bluetooth even while it is on Wi-Fi. For testing the Bluetooth path.
-- **Works on the H61E6 only.** The H706A, H7087 and H70B6 were tested and do not
-  work: they accept the Bluetooth connection and then ignore every plain frame,
-  and they do not answer the AES-GCM session handshake other projects use for
-  newer models. Those lights go unavailable when they fall off Wi-Fi; their
-  connection sensor still shows Bluetooth, meaning powered but off Wi-Fi.
-- A Bluetooth command that gets no answer raises an error.
-- Tested on real hardware with the H61E6 only. Home Assistant sees a change made
-  over Bluetooth at the next LAN status reply.
+## Adding a light
 
-## Planned
-
-- Power-on behavior and level, if the command the Govee app sends can be captured.
-- Segment colors for models that have segments.
+Lights are listed in the config entry data under `lights`, as
+`{"<8-byte id>": "<model>"}`. An entry upgraded from 0.6 takes its lights from
+the device registry once. There is no discovery flow yet.
 
 ## Testing
 
-`tests/check_light_logic.py` runs the light's transition logic against real
-Home Assistant classes with a fake device (nothing is sent on the network).
-Run it with a Python that has Home Assistant installed:
+Both checks need a Python that has Home Assistant installed, and send nothing
+over the air.
 
     python tests/check_light_logic.py custom_components
+    python tests/check_session.py custom_components
 
-`tests/check_confirm.py` checks command confirmation (lost command, light that
-never answers, newer command replacing an older one) and needs only Python 3.12:
-
-    python tests/check_confirm.py
+`check_light_logic.py` runs the light's fade logic and the other entities
+against real Home Assistant classes, and checks frames against a capture of the
+Govee app. `check_session.py` runs the held session against a simulated light
+that speaks the real protocol: connect, handshake, confirmed commands, a
+command the light ignores, a dropped link, a silent light, out of range, stop.
 
 ## Known limits
 
-- **It does not fix Wi-Fi dropouts.** A light that falls off Wi-Fi stays off Wi-Fi;
-  the Bluetooth path only keeps power and brightness working meanwhile.
-- **It cannot run next to the built-in integration.** Both listen on UDP port
-  4002. Remove the built-in "Govee lights local" entry before adding this one.
-- **Scene and music mode are not reported back.** The light's status reply only
-  carries on/off, brightness, color and color temperature, so those entities show
-  the last value Home Assistant sent.
-- **LAN Control must be on** for each light in the Govee app (device settings).
-  Some firmware turns it back off by itself.
+- **No color, color temperature, scenes or effects.** Only power and brightness
+  frames are known. A call that carries a color still sets power and brightness.
+- **A light needs an adapter or proxy in range with a free connection slot.**
+- **No way to add a light from the UI** (see Adding a light).
 - No firmware "update available" entity. That information is cloud only.
 
 ## Install

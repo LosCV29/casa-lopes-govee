@@ -1,122 +1,92 @@
-"""The Govee Light local integration."""
+"""Casa Lopes Govee: Govee lights over Bluetooth only."""
 
-import asyncio
-from errno import EADDRINUSE, EADDRNOTAVAIL, EMFILE, ENETDOWN, ENETUNREACH, ENOBUFS
 import logging
 
-from govee_local_api.controller import LISTENING_PORT
-
-from homeassistant.components import network
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryError
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 
-from .const import DISCOVERY_TIMEOUT, DOMAIN, REBIND_INTERVAL
-from .coordinator import GoveeLocalApiCoordinator, GoveeLocalConfigEntry
+from .const import (
+    BLUETOOTH_CONTROL_MODELS,
+    CONF_LIGHTS,
+    DOMAIN,
+    REMOVED_ENTITY_SUFFIXES,
+)
+from .coordinator import GoveeBluetoothCoordinator, GoveeConfigEntry
 
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.BUTTON,
     Platform.LIGHT,
     Platform.NUMBER,
-    Platform.SELECT,
     Platform.SENSOR,
 ]
-
-# Bind errors that clear up on their own (port freed, adapter back, resources
-# released); anything else needs user intervention and must not retry.
-TRANSIENT_BIND_ERRNOS = frozenset(
-    {EADDRINUSE, EADDRNOTAVAIL, EMFILE, ENETDOWN, ENETUNREACH, ENOBUFS}
-)
 
 _LOGGER = logging.getLogger(__name__)
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: GoveeLocalConfigEntry) -> None:
-    """Set up Govee light local from a config entry."""
+async def async_setup_entry(hass: HomeAssistant, entry: GoveeConfigEntry) -> None:
+    """Set up the lights of a config entry and open their Bluetooth links."""
 
-    listening_addresses = await async_get_listening_addresses(hass)
-    _LOGGER.debug("Enabled listening addresses: %s", listening_addresses)
-
-    if not listening_addresses:
-        raise ConfigEntryNotReady(
-            translation_domain=DOMAIN, translation_key="no_listening_addresses"
-        )
-
-    coordinator: GoveeLocalApiCoordinator = GoveeLocalApiCoordinator(
-        hass=hass, config_entry=entry, listening_addresses=listening_addresses
-    )
-
-    entry.async_on_unload(coordinator.async_cleanup)
-
-    try:
-        await coordinator.start()
-    except OSError as ex:
-        # No address bound. Adapters are enumerated once at startup, so retry
-        # rather than fail: a late or stale adapter recovers on the next attempt.
-        if ex.errno == EADDRINUSE:
-            raise ConfigEntryNotReady(
-                translation_domain=DOMAIN,
-                translation_key="port_in_use",
-                translation_placeholders={"port": LISTENING_PORT},
-            ) from ex
-        if ex.errno in TRANSIENT_BIND_ERRNOS:
-            raise ConfigEntryNotReady(
-                translation_domain=DOMAIN,
-                translation_key="bind_failed",
-                translation_placeholders={"error": ex.strerror or str(ex)},
-            ) from ex
+    if CONF_LIGHTS not in entry.data:
+        _async_import_lights(hass, entry)
+    if not entry.data.get(CONF_LIGHTS):
         raise ConfigEntryError(
-            translation_domain=DOMAIN,
-            translation_key="bind_failed",
-            translation_placeholders={"error": ex.strerror or str(ex)},
-        ) from ex
-
-    entry.async_on_unload(
-        async_track_time_interval(
-            hass,
-            coordinator.async_rebind_failed_addresses,
-            REBIND_INTERVAL,
-            name="Casa Lopes Govee rebind",
+            translation_domain=DOMAIN, translation_key="no_lights_configured"
         )
-    )
+    _async_remove_old_entities(hass, entry)
 
-    await coordinator.async_config_entry_first_refresh()
-
-    try:
-        async with asyncio.timeout(delay=DISCOVERY_TIMEOUT):
-            while not coordinator.devices:
-                await asyncio.sleep(delay=1)
-    except TimeoutError as ex:
-        raise ConfigEntryNotReady(
-            translation_domain=DOMAIN, translation_key="no_devices_found"
-        ) from ex
-
+    coordinator = GoveeBluetoothCoordinator(hass, entry)
     entry.runtime_data = coordinator
+    entry.async_on_unload(coordinator.async_stop)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Entities exist before the links come up, so nothing waits on Bluetooth.
+    coordinator.start()
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: GoveeLocalConfigEntry) -> None:
+async def async_unload_entry(hass: HomeAssistant, entry: GoveeConfigEntry) -> None:
     """Unload a config entry."""
     await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
 
 
-async def async_get_listening_addresses(hass: HomeAssistant) -> list[str]:
-    """Get the enabled IPv4 source addresses, with network mask, for Govee local."""
-    adapters = await network.async_get_adapters(hass)
-    for adapter in adapters:
-        _LOGGER.debug(
-            "Adapter %s (%s): %s",
-            adapter["name"],
-            "enabled" if adapter["enabled"] else "disabled",
-            [f"{ipv4['address']}/{ipv4['network_prefix']}" for ipv4 in adapter["ipv4"]],
+@callback
+def _async_import_lights(hass: HomeAssistant, entry: GoveeConfigEntry) -> None:
+    """Take the lights over from the Wi-Fi versions, once.
+
+    Up to 0.6 a light existed once it answered on the LAN, and its id and model
+    went into the device registry. Those devices become the list of lights, so
+    every entity keeps its id, name and area.
+    """
+    lights: dict[str, str] = {}
+    for device in dr.async_entries_for_config_entry(
+        dr.async_get(hass), entry.entry_id
+    ):
+        fingerprint = next(
+            (value for domain, value in device.identifiers if domain == DOMAIN), None
         )
-    return sorted(
-        {
-            f"{ipv4['address']}/{ipv4['network_prefix']}"
-            for adapter in adapters
-            if adapter["enabled"]
-            for ipv4 in adapter["ipv4"]
-        }
+        if fingerprint is None or not device.model_id:
+            continue
+        if device.model_id not in BLUETOOTH_CONTROL_MODELS:
+            _LOGGER.warning(
+                "Govee %s (%s) is not a model this integration can drive over "
+                "Bluetooth; it is left out",
+                device.model_id,
+                fingerprint,
+            )
+            continue
+        lights[fingerprint] = device.model_id
+    _LOGGER.info("Took over %d lights from the device registry", len(lights))
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_LIGHTS: lights}
     )
+
+
+@callback
+def _async_remove_old_entities(hass: HomeAssistant, entry: GoveeConfigEntry) -> None:
+    """Remove the registry entries of entities that only existed over Wi-Fi."""
+    registry = er.async_get(hass)
+    for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if entity.unique_id.endswith(REMOVED_ENTITY_SUFFIXES):
+            _LOGGER.info("Removing %s, which was a Wi-Fi only entity", entity.entity_id)
+            registry.async_remove(entity.entity_id)

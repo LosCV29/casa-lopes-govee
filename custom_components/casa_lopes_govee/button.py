@@ -4,27 +4,26 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import override
 
-from govee_local_api import GoveeDevice
-
 from homeassistant.components.button import (
     ButtonDeviceClass,
     ButtonEntity,
     ButtonEntityDescription,
 )
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .coordinator import GoveeLocalApiCoordinator, GoveeLocalConfigEntry
+from .coordinator import GoveeBluetoothCoordinator, GoveeConfigEntry
 from .entity import govee_device_info
+from .session import GoveeLight
 
 
 @dataclass(frozen=True, kw_only=True)
 class GoveeButtonDescription(ButtonEntityDescription):
     """Describes a Casa Lopes Govee button."""
 
-    press_fn: Callable[[GoveeLocalApiCoordinator, GoveeDevice], Awaitable[None]]
+    press_fn: Callable[[GoveeBluetoothCoordinator, GoveeLight], Awaitable[None]]
 
 
 BUTTONS: tuple[GoveeButtonDescription, ...] = (
@@ -45,26 +44,20 @@ BUTTONS: tuple[GoveeButtonDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: GoveeLocalConfigEntry,
+    config_entry: GoveeConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the buttons."""
 
     coordinator = config_entry.runtime_data
-
-    @callback
-    def add_device(device: GoveeDevice) -> None:
-        async_add_entities(
-            GoveeButton(coordinator, device, description) for description in BUTTONS
-        )
-
-    for device in coordinator.devices:
-        add_device(device)
-
-    coordinator.async_add_discovery_listener(add_device)
+    async_add_entities(
+        GoveeButton(coordinator, device, description)
+        for device in coordinator.devices
+        for description in BUTTONS
+    )
 
 
-class GoveeButton(CoordinatorEntity[GoveeLocalApiCoordinator], ButtonEntity):
+class GoveeButton(CoordinatorEntity[GoveeBluetoothCoordinator], ButtonEntity):
     """A one-shot action on a light."""
 
     entity_description: GoveeButtonDescription
@@ -72,8 +65,8 @@ class GoveeButton(CoordinatorEntity[GoveeLocalApiCoordinator], ButtonEntity):
 
     def __init__(
         self,
-        coordinator: GoveeLocalApiCoordinator,
-        device: GoveeDevice,
+        coordinator: GoveeBluetoothCoordinator,
+        device: GoveeLight,
         description: GoveeButtonDescription,
     ) -> None:
         """Initialize the button."""
@@ -81,13 +74,13 @@ class GoveeButton(CoordinatorEntity[GoveeLocalApiCoordinator], ButtonEntity):
         self.entity_description = description
         self._device = device
         self._attr_unique_id = f"{device.fingerprint}_{description.key}"
-        self._attr_device_info = govee_device_info(coordinator, device)
+        self._attr_device_info = govee_device_info(device)
 
     @property
     @override
     def available(self) -> bool:
-        """Return True while the light answers on the LAN."""
-        return super().available and self.coordinator.lan_reachable(self._device)
+        """Return True while the Bluetooth link to the light is up."""
+        return super().available and self.coordinator.connected(self._device)
 
     @override
     async def async_press(self) -> None:

@@ -1,0 +1,297 @@
+"""A held Bluetooth connection to one Govee light.
+
+The connection is opened once and kept open. Commands are single writes on the
+open link, and the light is asked for its state every heartbeat, so a change
+made in the Govee app shows up here within a few seconds. When the link drops,
+the session opens it again on its own.
+
+Every command is checked by reading the state back from the light. A light that
+does not report the new state makes the command raise.
+"""
+
+import asyncio
+from collections.abc import Callable
+import contextlib
+from dataclasses import dataclass
+from datetime import datetime
+import logging
+import time
+
+from bleak.exc import BleakError
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from homeassistant.components import bluetooth
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
+
+from . import ble
+from .const import BLUETOOTH_ENCRYPTED_MODELS
+
+_LOGGER = logging.getLogger(__name__)
+
+# Seconds between heartbeats. The Govee app sends one every 2 seconds.
+HEARTBEAT_INTERVAL = 2.0
+# A link with no frame from the light for this long is treated as dead.
+SILENCE_LIMIT = 10.0
+# Seconds to wait for the light to report the state a command asked for.
+CONFIRM_WAIT = 2.0
+# Pause after each write; the light drops frames written back to back.
+WRITE_GAP = 0.05
+# Seconds between attempts to open the link: first, and longest.
+RECONNECT_MIN = 2.0
+RECONNECT_MAX = 30.0
+
+FIELD_ON = "on"
+FIELD_BRIGHTNESS = "brightness"
+
+
+@dataclass
+class GoveeLight:
+    """One light: who it is, and the last state it reported over Bluetooth."""
+
+    fingerprint: str
+    sku: str
+    on: bool | None = None
+    # Brightness in percent, 1 to 100.
+    brightness: int | None = None
+    firmware: str | None = None
+    last_seen: datetime | None = None
+    connected: bool = False
+
+    @property
+    def address(self) -> str:
+        """Bluetooth address: the last 6 bytes of the light's id."""
+        return ble.ble_address(self.fingerprint)
+
+    @property
+    def encrypted(self) -> bool:
+        """True if this model wants every frame sealed with a session key."""
+        return self.sku in BLUETOOTH_ENCRYPTED_MODELS
+
+    @property
+    def name(self) -> str:
+        """Name used in logs and errors."""
+        return f"Govee {self.sku} ({self.address})"
+
+
+class LightSession:
+    """Keeps the Bluetooth link to one light open and speaks its protocol."""
+
+    def __init__(
+        self, hass: HomeAssistant, light: GoveeLight, on_change: Callable[[], None]
+    ) -> None:
+        """Initialize; nothing is connected until the session is started."""
+        self._hass = hass
+        self.light = light
+        self._on_change = on_change
+        self._client: BleakClientWithServiceCache | None = None
+        self._key: bytes | None = None
+        self._handshake_frames: asyncio.Queue[bytes] | None = None
+        self._lost = asyncio.Event()
+        self._frame_seen = asyncio.Event()
+        self._power_known = asyncio.Event()
+        self._write_lock = asyncio.Lock()
+        self._last_frame = 0.0
+        self._task: asyncio.Task[None] | None = None
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self, create_task: Callable[..., asyncio.Task[None]]) -> None:
+        """Start keeping the link open, as a background task."""
+        self._task = create_task(
+            self._hass,
+            self._async_run(),
+            name=f"Casa Lopes Govee session {self.light.address}",
+        )
+
+    async def async_stop(self) -> None:
+        """Close the link and stop reopening it."""
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _async_run(self) -> None:
+        delay = RECONNECT_MIN
+        while True:
+            try:
+                await self._async_hold_link()
+                delay = RECONNECT_MIN
+            except (BleakError, TimeoutError, HomeAssistantError) as err:
+                _LOGGER.debug("%s: link not held: %s", self.light.name, err)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX)
+
+    async def _async_hold_link(self) -> None:
+        """Open the link, then hold it until it drops. Returns only if it was up."""
+        light = self.light
+        device = bluetooth.async_ble_device_from_address(
+            self._hass, light.address, connectable=True
+        )
+        if device is None:
+            raise HomeAssistantError("not heard by any Bluetooth adapter or proxy")
+
+        self._lost = asyncio.Event()
+        client = await establish_connection(
+            BleakClientWithServiceCache,
+            device,
+            light.name,
+            disconnected_callback=lambda _client: self._lost.set(),
+            max_attempts=2,
+        )
+        try:
+            self._key = None
+            self._handshake_frames = asyncio.Queue()
+            await client.start_notify(ble.NOTIFY_UUID, self._handle_notification)
+            if light.encrypted:
+                self._key = await ble.async_handshake(
+                    client, self._handshake_frames, light.name
+                )
+            self._handshake_frames = None
+            self._client = client
+            self._last_frame = time.monotonic()
+            self._power_known.clear()
+            for query in (ble.QUERY_POWER, ble.QUERY_BRIGHTNESS, ble.QUERY_FIRMWARE):
+                await self._async_write(query)
+            # The light counts as connected once it has reported its power, so
+            # an entity goes from unavailable straight to its real state.
+            async with asyncio.timeout(CONFIRM_WAIT):
+                await self._power_known.wait()
+            self._set_connected(True)
+            _LOGGER.info("%s: Bluetooth link is up", light.name)
+            await self._async_heartbeat()
+        finally:
+            self._client = None
+            self._key = None
+            self._handshake_frames = None
+            was_connected = light.connected
+            self._set_connected(False)
+            if was_connected:
+                _LOGGER.warning("%s: Bluetooth link dropped", light.name)
+            with contextlib.suppress(BleakError, TimeoutError):
+                await client.disconnect()
+
+    async def _async_heartbeat(self) -> None:
+        """Ask for the state every heartbeat until the link drops or goes silent."""
+        beat = 0
+        while True:
+            try:
+                async with asyncio.timeout(HEARTBEAT_INTERVAL):
+                    await self._lost.wait()
+                return
+            except TimeoutError:
+                pass
+            if time.monotonic() - self._last_frame > SILENCE_LIMIT:
+                raise HomeAssistantError("the light stopped answering")
+            beat += 1
+            await self._async_write(
+                ble.QUERY_POWER if beat % 2 else ble.QUERY_BRIGHTNESS
+            )
+
+    # -- frames in ---------------------------------------------------------
+
+    def _handle_notification(self, _sender: object, data: bytearray) -> None:
+        frame = bytes(data)
+        if self._handshake_frames is not None:
+            self._handshake_frames.put_nowait(frame)
+            return
+        if self._key is not None:
+            if len(frame) != 20:
+                return
+            frame = ble.unseal(self._key, frame)
+        if not ble.checksum_ok(frame):
+            return
+        self._last_frame = time.monotonic()
+        light = self.light
+        before = (light.on, light.brightness, light.firmware, light.last_seen)
+        for field, value in ble.parse_state([frame]).items():
+            setattr(light, field, value)
+            if field == FIELD_ON:
+                self._power_known.set()
+        if firmware := ble.parse_firmware(frame):
+            light.firmware = firmware
+        # To the minute, so a healthy light does not write a new state every beat.
+        light.last_seen = dt_util.utcnow().replace(second=0, microsecond=0)
+        self._frame_seen.set()
+        if before != (light.on, light.brightness, light.firmware, light.last_seen):
+            self._on_change()
+
+    def _set_connected(self, connected: bool) -> None:
+        if self.light.connected != connected:
+            self.light.connected = connected
+            self._on_change()
+
+    # -- frames out --------------------------------------------------------
+
+    async def _async_write(self, frame: bytes) -> None:
+        client = self._client
+        if client is None:
+            raise HomeAssistantError(
+                f"{self.light.name} is not connected over Bluetooth"
+            )
+        async with self._write_lock:
+            try:
+                await client.write_gatt_char(
+                    ble.WRITE_UUID,
+                    ble.seal(self._key, frame) if self._key else frame,
+                    response=False,
+                )
+            except (BleakError, TimeoutError) as err:
+                self._lost.set()
+                raise HomeAssistantError(
+                    f"Bluetooth write to {self.light.name} failed: {err}"
+                ) from err
+            await asyncio.sleep(WRITE_GAP)
+
+    async def async_query(self) -> None:
+        """Ask the light for its power and brightness now and wait for an answer."""
+        self._frame_seen.clear()
+        await self._async_write(ble.QUERY_POWER)
+        await self._async_write(ble.QUERY_BRIGHTNESS)
+        try:
+            async with asyncio.timeout(CONFIRM_WAIT):
+                await self._frame_seen.wait()
+        except TimeoutError as err:
+            raise HomeAssistantError(f"{self.light.name} did not answer") from err
+
+    async def async_set(
+        self, field: str, value: bool | int, *, confirm: bool = True
+    ) -> None:
+        """Send a power or brightness command and check the light took it.
+
+        The check is a read of the same value back from the light. With
+        ``confirm`` off the command is only written; that is for the steps
+        inside a fade, where the next step follows at once.
+        """
+        if field == FIELD_ON:
+            command, query = ble.power_frame(bool(value)), ble.QUERY_POWER
+        elif field == FIELD_BRIGHTNESS:
+            command, query = ble.brightness_frame(int(value)), ble.QUERY_BRIGHTNESS
+        else:
+            raise ValueError(f"Unknown field: {field}")
+
+        await self._async_write(command)
+        if not confirm:
+            setattr(self.light, field, value)
+            self._on_change()
+            return
+
+        deadline = time.monotonic() + CONFIRM_WAIT
+        while True:
+            self._frame_seen.clear()
+            await self._async_write(query)
+            if getattr(self.light, field) == value:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HomeAssistantError(
+                    f"{self.light.name} did not confirm {field} = {value}; "
+                    f"it reports {getattr(self.light, field)}"
+                )
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(min(remaining, 0.3)):
+                    await self._frame_seen.wait()
+            if getattr(self.light, field) == value:
+                return

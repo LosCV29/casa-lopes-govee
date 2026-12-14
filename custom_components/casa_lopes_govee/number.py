@@ -2,16 +2,15 @@
 
 from typing import override
 
-from govee_local_api import GoveeDevice, GoveeLightFeatures
-
 from homeassistant.components.number import NumberDeviceClass, NumberMode, RestoreNumber
 from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTime
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import MAX_TRANSITION_SECONDS, TRANSITION_OFF, TRANSITION_ON
-from .coordinator import GoveeLocalApiCoordinator, GoveeLocalConfigEntry
+from .coordinator import GoveeBluetoothCoordinator, GoveeConfigEntry
 from .entity import govee_device_info
+from .session import GoveeLight as GoveeDevice
 
 # (direction, translation key)
 TRANSITION_NUMBERS: tuple[tuple[str, str], ...] = (
@@ -22,21 +21,13 @@ TRANSITION_NUMBERS: tuple[tuple[str, str], ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: GoveeLocalConfigEntry,
+    config_entry: GoveeConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the transition time numbers."""
 
     coordinator = config_entry.runtime_data
-
-    @callback
-    def add_device(device: GoveeDevice) -> None:
-        capabilities = device.capabilities
-        if not capabilities or not (
-            GoveeLightFeatures.BRIGHTNESS & capabilities.features
-        ):
-            # Transitions are brightness fades; an on/off-only light has none.
-            return
+    for device in coordinator.devices:
         async_add_entities(
             [
                 *(
@@ -46,11 +37,6 @@ async def async_setup_entry(
                 GoveeTurnOnBrightnessNumber(coordinator, device),
             ]
         )
-
-    for device in coordinator.devices:
-        add_device(device)
-
-    coordinator.async_add_discovery_listener(add_device)
 
 
 class GoveeTransitionTimeNumber(RestoreNumber):
@@ -72,7 +58,7 @@ class GoveeTransitionTimeNumber(RestoreNumber):
 
     def __init__(
         self,
-        coordinator: GoveeLocalApiCoordinator,
+        coordinator: GoveeBluetoothCoordinator,
         device: GoveeDevice,
         direction: str,
         translation_key: str,
@@ -83,7 +69,7 @@ class GoveeTransitionTimeNumber(RestoreNumber):
         self._direction = direction
         self._attr_translation_key = translation_key
         self._attr_unique_id = f"{device.fingerprint}_{translation_key}"
-        self._attr_device_info = govee_device_info(coordinator, device)
+        self._attr_device_info = govee_device_info(device)
         self._attr_native_value = 0.0
 
     @override
@@ -126,13 +112,13 @@ class GoveeTurnOnBrightnessNumber(RestoreNumber):
     _attr_should_poll = False
 
     def __init__(
-        self, coordinator: GoveeLocalApiCoordinator, device: GoveeDevice
+        self, coordinator: GoveeBluetoothCoordinator, device: GoveeDevice
     ) -> None:
         """Initialize the number."""
         self._coordinator = coordinator
         self._device = device
         self._attr_unique_id = f"{device.fingerprint}_turn_on_brightness"
-        self._attr_device_info = govee_device_info(coordinator, device)
+        self._attr_device_info = govee_device_info(device)
         self._attr_native_value = 0.0
 
     @override
