@@ -236,8 +236,8 @@ async def main() -> None:
     assert first[:2] == b"\xe7\x01" and ble.checksum_ok(first)
     assert first != ble.handshake_frame(1)
     assert ble.unseal(key, ble.seal(key, first)) == first
-    assert BLUETOOTH_ENCRYPTED_MODELS == {"H706A", "H7087", "H70B6"}
-    assert BLUETOOTH_CONTROL_MODELS == {"H61E6", "H706A", "H7087", "H70B6"}
+    assert BLUETOOTH_ENCRYPTED_MODELS == {"H6840", "H706A", "H7087", "H70B6"}
+    assert BLUETOOTH_CONTROL_MODELS == {"H61E6", "H6840", "H706A", "H7087", "H70B6"}
     print("12b sealed bluetooth session checks pass")
 
     # 13. Only the last step of a fade is confirmed with the light.

@@ -20,8 +20,9 @@ CONNECTIONS = [CONNECTION_BLUETOOTH, CONNECTION_OFFLINE]
 
 # Models that ignore plain Bluetooth frames and want every frame sealed with a
 # session key (see ble.py). H7087, H706A and H70B6 were all driven this way on
-# real hardware.
-BLUETOOTH_ENCRYPTED_MODELS = frozenset({"H706A", "H7087", "H70B6"})
+# real hardware; the H6840 tree answered the sealed handshake and sealed queries
+# (and ignored plain ones) on 2026-12-15.
+BLUETOOTH_ENCRYPTED_MODELS = frozenset({"H6840", "H706A", "H7087", "H70B6"})
 
 # Models this integration can drive: H61E6 obeys plain frames (confirmed on real
 # hardware), the rest use the sealed session.

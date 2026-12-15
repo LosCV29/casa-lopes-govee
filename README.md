@@ -22,6 +22,7 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 | 0.6.0 | Bluetooth path now works on the H706A, H7087 and H70B6, which want a sealed session. |
 | 0.7.0 | Bluetooth only. One held connection per light. The LAN code, UDP port 4002 and the `govee-local-api` library are gone. Lights are brightness only. |
 | 0.8.0 | Color and white temperature on the H7087 and H70B6. |
+| 0.8.1 | H6840 Christmas tree, over the sealed session, brightness only. |
 
 ## How it works
 
@@ -48,6 +49,7 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 | Model | Frames | Color |
 | --- | --- | --- |
 | H61E6 | plain | no |
+| H6840 | sealed session | no |
 | H706A | sealed session | no |
 | H7087 | sealed session | yes, segments layout |
 | H70B6 | sealed session | yes, whole layout |
@@ -82,7 +84,7 @@ answers on `…2b10`. The light's Bluetooth address is the last 6 bytes of its
 - `aa 01` power query, `aa 04` brightness query, `aa 06` firmware query
 - `ee 30 01 <on>` sent by the light when its power changes
 
-## Sealed session (H706A, H7087, H70B6)
+## Sealed session (H6840, H706A, H7087, H70B6)
 
 Worked out from a Bluetooth capture of the Govee app, then confirmed on real
 lights. Frames are still the usual 20 bytes on the same two characteristics.
