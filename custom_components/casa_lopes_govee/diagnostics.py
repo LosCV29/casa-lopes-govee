@@ -22,5 +22,14 @@ async def async_get_config_entry_diagnostics(
                 "firmware": light.firmware,
             }
             for light in entry.runtime_data.devices
-        ]
+        ],
+        "thermometers": [
+            {
+                "sku": listener.thermometer.sku,
+                "current": listener.thermometer.current,
+                "battery": listener.thermometer.battery,
+                "temperatures": dict(listener.thermometer.temperatures),
+            }
+            for listener in entry.runtime_data.thermometers
+        ],
     }

@@ -1,4 +1,4 @@
-"""Casa Lopes Govee: Govee lights over Bluetooth only."""
+"""Casa Lopes Govee: Govee lights and meat thermometers over Bluetooth only."""
 
 import logging
 

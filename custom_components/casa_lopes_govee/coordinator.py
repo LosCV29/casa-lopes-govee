@@ -10,6 +10,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
     CONF_LIGHTS,
+    CONF_THERMOMETERS,
     CONNECTION_BLUETOOTH,
     CONNECTION_OFFLINE,
     IDENTIFY_BLINKS,
@@ -18,6 +19,7 @@ from .const import (
     TRANSITION_ON,
 )
 from .session import FIELD_BRIGHTNESS, FIELD_ON, GoveeLight, LightSession
+from .thermometer import THERMOMETER_PROBES, GoveeThermometer, ThermometerListener
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -50,6 +52,13 @@ class GoveeBluetoothCoordinator(DataUpdateCoordinator[None]):
             light.fingerprint: LightSession(hass, light, self._async_light_changed)
             for light in self.devices
         }
+        # Thermometers are only listened to; their entities hear the listener
+        # directly, so a reading every few seconds does not touch the lights.
+        self.thermometers: list[ThermometerListener] = [
+            ThermometerListener(hass, GoveeThermometer(address=address, sku=sku))
+            for address, sku in config_entry.data.get(CONF_THERMOMETERS, {}).items()
+            if sku in THERMOMETER_PROBES
+        ]
         # Default transition seconds per light, set by the number entities.
         self._transition_defaults: dict[str, dict[str, float]] = {}
         # Brightness percent a light is set to when switched on (0 = leave it).
@@ -63,9 +72,13 @@ class GoveeBluetoothCoordinator(DataUpdateCoordinator[None]):
         """Start every session. Each connects in the background."""
         for session in self._sessions.values():
             session.start(self.config_entry.async_create_background_task)
+        for listener in self.thermometers:
+            listener.start()
 
     async def async_stop(self) -> None:
-        """Close every Bluetooth link."""
+        """Close every Bluetooth link and stop listening to thermometers."""
+        for listener in self.thermometers:
+            listener.stop()
         await asyncio.gather(
             *(session.async_stop() for session in self._sessions.values())
         )

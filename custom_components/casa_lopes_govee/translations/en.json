@@ -23,6 +23,9 @@
       },
       "last_seen": {
         "name": "Last seen"
+      },
+      "probe_temperature": {
+        "name": "Probe {probe}"
       }
     },
     "number": {

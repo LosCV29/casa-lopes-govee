@@ -8,6 +8,10 @@ MANUFACTURER = "Govee"
 # address.
 CONF_LIGHTS = "lights"
 
+# Config entry data key: every meat thermometer, as {Bluetooth address: model}.
+# Thermometers are only listened to (see thermometer.py); nothing is connected.
+CONF_THERMOMETERS = "thermometers"
+
 # Default transition times, in seconds, used when a service call gives none.
 TRANSITION_ON = "on"
 TRANSITION_OFF = "off"

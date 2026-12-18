@@ -23,6 +23,7 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 | 0.7.0 | Bluetooth only. One held connection per light. The LAN code, UDP port 4002 and the `govee-local-api` library are gone. Lights are brightness only. |
 | 0.8.0 | Color and white temperature on the H7087 and H70B6. |
 | 0.8.1 | H6840 Christmas tree, over the sealed session, brightness only. |
+| 0.9.0 | H5055 six-probe meat thermometer, read from its Bluetooth broadcasts. Listen only: nothing is connected. |
 
 ## How it works
 
@@ -99,6 +100,24 @@ Sealing: AES-128-ECB over bytes 0 to 15, RC4 over bytes 16 to 19, same key. The
 session key is new on every connection. The commands inside are the plain ones
 (`33 01 00/01` power, `33 04 <percent>` brightness, `aa 01` / `aa 04` queries).
 
+## Meat thermometer (H5055)
+
+The six-probe H5055 broadcasts its readings on its own. This integration only
+listens, through the same adapters and proxies, so a thermometer takes no
+connection slot. It gives one temperature sensor per probe, a battery sensor
+and a last seen sensor. A probe is unavailable while its socket is empty, and
+every probe goes unavailable after 90 seconds without a broadcast.
+
+Home Assistant's built-in Govee Bluetooth integration reads the unit this was
+written against as nonsense, because that unit broadcasts a different layout
+from the one the built-in decoder expects. The layout, and what was and was not
+confirmed on real hardware, is described at the top of `thermometer.py`. The
+alarm limits set in the Govee app are not decoded.
+
+Thermometers are listed in the config entry data under `thermometers`, as
+`{"<Bluetooth address>": "H5055"}`. Leave the built-in integration's entry for
+the same thermometer disabled or ignored.
+
 ## Adding a light
 
 Lights are listed in the config entry data under `lights`, as
@@ -107,17 +126,20 @@ the device registry once. There is no discovery flow yet.
 
 ## Testing
 
-Both checks need a Python that has Home Assistant installed, and send nothing
+The checks need a Python that has Home Assistant installed, and send nothing
 over the air.
 
     python tests/check_light_logic.py custom_components
     python tests/check_session.py custom_components
+    python tests/check_thermometer.py custom_components
 
 `check_light_logic.py` runs the light's fade logic and the other entities
 against real Home Assistant classes, and checks frames against a capture of the
 Govee app. `check_session.py` runs the held session against a simulated light
 that speaks the real protocol: connect, handshake, confirmed commands, a
 command the light ignores, a dropped link, a silent light, out of range, stop.
+`check_thermometer.py` decodes real broadcasts captured from an H5055 and runs
+the probe sensors through plugged, unplugged and silent.
 
 ## Known limits
 
