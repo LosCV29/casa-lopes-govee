@@ -26,6 +26,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from . import ble
+from .effects import Effect
 from .const import (
     BLUETOOTH_COLOR_LAYOUTS,
     BLUETOOTH_ENCRYPTED_MODELS,
@@ -63,6 +64,8 @@ class GoveeLight:
     # in the Govee app does not show. Exactly one of the two is set, or neither.
     rgb: tuple[int, int, int] | None = None
     kelvin: int | None = None
+    # Effect last started from here; cleared when a color is set from here.
+    effect: str | None = None
     firmware: str | None = None
     last_seen: datetime | None = None
     connected: bool = False
@@ -105,6 +108,7 @@ class LightSession:
         self._frame_seen = asyncio.Event()
         self._power_known = asyncio.Event()
         self._acknowledged: asyncio.Queue[int] = asyncio.Queue()
+        self._data_taken = asyncio.Event()
         self._write_lock = asyncio.Lock()
         self._last_frame = 0.0
         self._task: asyncio.Task[None] | None = None
@@ -226,6 +230,8 @@ class LightSession:
                 self._power_known.set()
         if (command := ble.acknowledged(frame)) is not None:
             self._acknowledged.put_nowait(command)
+        if ble.data_taken(frame):
+            self._data_taken.set()
         if firmware := ble.parse_firmware(frame):
             light.firmware = firmware
         # To the minute, so a healthy light does not write a new state every beat.
@@ -241,25 +247,27 @@ class LightSession:
 
     # -- frames out --------------------------------------------------------
 
-    async def _async_write(self, frame: bytes) -> None:
+    async def _async_write(self, *frames: bytes) -> None:
+        """Write frames one after another; no other write gets in between."""
         client = self._client
         if client is None:
             raise HomeAssistantError(
                 f"{self.light.name} is not connected over Bluetooth"
             )
         async with self._write_lock:
-            try:
-                await client.write_gatt_char(
-                    ble.WRITE_UUID,
-                    ble.seal(self._key, frame) if self._key else frame,
-                    response=False,
-                )
-            except (BleakError, TimeoutError) as err:
-                self._lost.set()
-                raise HomeAssistantError(
-                    f"Bluetooth write to {self.light.name} failed: {err}"
-                ) from err
-            await asyncio.sleep(WRITE_GAP)
+            for frame in frames:
+                try:
+                    await client.write_gatt_char(
+                        ble.WRITE_UUID,
+                        ble.seal(self._key, frame) if self._key else frame,
+                        response=False,
+                    )
+                except (BleakError, TimeoutError) as err:
+                    self._lost.set()
+                    raise HomeAssistantError(
+                        f"Bluetooth write to {self.light.name} failed: {err}"
+                    ) from err
+                await asyncio.sleep(WRITE_GAP)
 
     async def async_query(self) -> None:
         """Ask the light for its power and brightness now and wait for an answer."""
@@ -326,6 +334,51 @@ class LightSession:
         command = ble.color_frame(
             layout, rgb, kelvin or 0, SEGMENT_MASKS.get(self.light.sku, 0)
         )
+        await self._async_acknowledged(command, "the color command")
+        self.light.rgb = None if kelvin else rgb
+        self.light.kelvin = kelvin
+        self.light.effect = None
+        self._on_change()
+
+    async def async_play_effect(self, effect: Effect) -> None:
+        """Hand the light an effect's data, then start the effect.
+
+        The light does not report what it is playing, so the checks are its
+        answers: one that it has the data, one to the play command. A missing
+        answer raises.
+        """
+        writes = ble.effect_writes(effect.data)
+        if writes:
+            self._data_taken.clear()
+            await self._async_write(*writes)
+            try:
+                async with asyncio.timeout(CONFIRM_WAIT):
+                    await self._data_taken.wait()
+            except TimeoutError as err:
+                longest = max(len(write) for write in writes)
+                raise HomeAssistantError(
+                    f"{self.light.name} did not take the data of {effect.name} "
+                    f"(longest write {longest} bytes; the Bluetooth link "
+                    f"carries {self._write_room()})"
+                ) from err
+        await self._async_acknowledged(
+            ble.DIY_FRAME if effect.code is None else ble.scene_frame(effect.code),
+            f"the command to play {effect.name}",
+        )
+        self.light.effect = effect.name
+        self.light.rgb = None
+        self.light.kelvin = None
+        self._on_change()
+
+    def _write_room(self) -> str:
+        """Bytes one write can carry on this link, for an error message."""
+        try:
+            return f"{self._client.mtu_size - 3} bytes"
+        except (AttributeError, TypeError, BleakError):
+            return "an unknown number of bytes"
+
+    async def _async_acknowledged(self, command: bytes, what: str) -> None:
+        """Write a command and wait for the light's ``33 <command>`` answer."""
         while not self._acknowledged.empty():
             self._acknowledged.get_nowait()
         await self._async_write(command)
@@ -335,8 +388,5 @@ class LightSession:
                     pass
         except TimeoutError as err:
             raise HomeAssistantError(
-                f"{self.light.name} did not acknowledge the color command"
+                f"{self.light.name} did not acknowledge {what}"
             ) from err
-        self.light.rgb = None if kelvin else rgb
-        self.light.kelvin = kelvin
-        self._on_change()

@@ -16,6 +16,7 @@ sys.path.insert(0, sys.argv[1])
 from homeassistant.exceptions import HomeAssistantError  # noqa: E402
 
 from casa_lopes_govee import ble, session  # noqa: E402
+from casa_lopes_govee.effects import load_effects  # noqa: E402
 from casa_lopes_govee.session import GoveeLight, LightSession  # noqa: E402
 
 # Short timings, so the check runs in seconds.
@@ -41,6 +42,11 @@ class SimulatedLight:
         self.lost = None
         self.plain_frames_ignored = 0
         self.disconnected = False
+        self.mtu_size = 512
+        self.written: list[bytes] = []  # every write after the handshake, plain
+        self.effect_data = b""  # effect data in hand, complete or not
+        self.effect_complete = False
+        self.played = b""
 
     async def start_notify(self, uuid, callback):
         assert uuid == ble.NOTIFY_UUID
@@ -54,7 +60,8 @@ class SimulatedLight:
         asyncio.get_running_loop().call_soon(self.notify, None, bytearray(data))
 
     async def write_gatt_char(self, uuid, data, response):
-        assert uuid == ble.WRITE_UUID and response is False and len(data) == 20
+        assert uuid == ble.WRITE_UUID and response is False
+        assert len(data) == 20 or self.sealed, "only sealed lights take long writes"
         if self.mute:
             return
         if self.sealed and self.key is None:
@@ -70,10 +77,33 @@ class SimulatedLight:
                 self.key = self._pending_key
             return
         plain = ble.unseal(self.key, data) if self.key else data
+        self.written.append(plain)
+        if plain[0] == 0xA4:
+            # A long write of effect data: a4 00 00 01 02 00, then a4 ff ff.
+            assert ble.with_checksum(plain[:-1]) == plain, "bad long write"
+            if self.ignore_commands:
+                return
+            if plain[1:3] == b"\x00\x00":
+                self.effect_data, self.effect_complete = plain[6:-1], False
+            else:
+                self.effect_data += plain[3:-1]
+                self.effect_complete = True
+                self._reply(ble.frame(0xA4, 0x58), self.key)
+            return
         if not ble.checksum_ok(plain):
             self.plain_frames_ignored += 1
             return
         kind, what, value = plain[0], plain[1], plain[2]
+        if kind == 0xA3 and not self.ignore_commands:
+            # Effect data in frames: a3 00 01 <count>, a3 <n>, then a3 ff.
+            if what == 0x00:
+                self.effect_data, self.effect_complete = plain[4:19], False
+            else:
+                self.effect_data += plain[2:19]
+            if what == 0xFF:
+                self.effect_complete = True
+                self._reply(ble.frame(0xA3, 0x58), self.key)
+            return
         if kind == 0xAA and what == 0x01:
             self._reply(ble.frame(0xAA, 0x01, int(self.on)), self.key)
         elif kind == 0xAA and what == 0x04:
@@ -88,6 +118,7 @@ class SimulatedLight:
                 self.brightness = value
             elif what == 0x05:
                 self.color = plain[2:14]
+                self.played = plain[2:5]
             self._reply(ble.frame(0x33, what), self.key)
 
 
@@ -187,10 +218,15 @@ async def check(sku: str) -> None:
     if rig.light.color_layout:
         await rig.session.async_set_color((255, 0, 0))
         assert rig.light.rgb == (255, 0, 0) and rig.light.kelvin is None
-        assert rig.sim.color.hex() == "1501ff0000000000000007" + "00", rig.sim.color.hex()
+        segments = rig.light.color_layout == "segments"
+        assert rig.sim.color.hex() == (
+            "1501ff0000000000000007" + "00" if segments else "0dff0000" + "00" * 8
+        ), rig.sim.color.hex()
         await rig.session.async_set_color((255, 200, 150), 2700)
         assert rig.light.rgb is None and rig.light.kelvin == 2700
-        assert rig.sim.color.hex() == "1501ffffff0a8cffc8960700", rig.sim.color.hex()
+        assert rig.sim.color.hex() == (
+            "1501ffffff0a8cffc8960700" if segments else "0dffc8960a8cffc896000000"
+        ), rig.sim.color.hex()
         rig.sim.ignore_commands = True
         await expect_error(rig.session.async_set_color((0, 0, 255)), "did not acknowledge")
         assert rig.light.kelvin == 2700, "state must stay at the last acknowledged color"
@@ -198,6 +234,47 @@ async def check(sku: str) -> None:
         print("  ok: color and white acknowledged")
     else:
         await expect_error(rig.session.async_set_color((255, 0, 0)), "does not take color")
+
+    # 5c. Effects: data handed over whole, then played; no answer raises.
+    if rig.sealed:
+        effects = load_effects("H6840")
+        for name, play in (
+            ("xmas", "0a0e00"),  # DIY pattern, long writes
+            ("Christmas Decor", "049846"),  # scene, two full long writes
+            ("Christmas", "049746"),  # scene, 20-byte frames
+            ("Ribbon", None),  # scene, four 20-byte frames
+            ("Meteor", "042600"),  # scene with a number only
+        ):
+            effect = effects[name]
+            rig.sim.effect_data, rig.sim.effect_complete = b"", False
+            first = len(rig.sim.written)
+            await rig.session.async_play_effect(effect)
+            assert rig.light.effect == name and rig.light.kelvin is None
+            assert rig.sim.effect_data.rstrip(b"\x00") == effect.data.rstrip(b"\x00"), name
+            assert rig.sim.effect_complete == bool(effect.data), name
+            if play:
+                assert rig.sim.played.hex() == play, (name, rig.sim.played.hex())
+            # The data writes go out together; no heartbeat query in between.
+            data_writes = [
+                at
+                for at, write in enumerate(rig.sim.written[first:])
+                if write[0] in (0xA3, 0xA4)
+            ]
+            assert len(data_writes) == len(ble.effect_writes(effect.data)), name
+            if data_writes:
+                assert data_writes[-1] - data_writes[0] == len(data_writes) - 1, name
+        await rig.session.async_set_color((0, 255, 0))
+        assert rig.light.effect is None, "a color ends the effect"
+        rig.sim.ignore_commands = True
+        await expect_error(
+            rig.session.async_play_effect(effects["xmas"]), "did not take the data"
+        )
+        await expect_error(
+            rig.session.async_play_effect(effects["Meteor"]), "did not acknowledge"
+        )
+        assert rig.light.effect is None, "state must stay at the last confirmed effect"
+        rig.sim.ignore_commands = False
+        print("  ok: effects handed over and played")
 
     # 6. A dropped link is reported and reopened, with a new session key.
     first = rig.sim
@@ -238,6 +315,7 @@ async def check(sku: str) -> None:
 
 async def main() -> None:
     await check("H7087")  # sealed
+    await check("H6840")  # sealed, whole-light color, effects
     await check("H61E6")  # plain
     print("ALL SESSION CHECKS PASS")
 

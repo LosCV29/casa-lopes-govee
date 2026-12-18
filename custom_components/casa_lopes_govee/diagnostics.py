@@ -20,6 +20,7 @@ async def async_get_config_entry_diagnostics(
                 "on": light.on,
                 "brightness": light.brightness,
                 "firmware": light.firmware,
+                "effect": light.effect,
             }
             for light in entry.runtime_data.devices
         ],

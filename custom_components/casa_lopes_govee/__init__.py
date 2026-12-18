@@ -38,6 +38,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeConfigEntry) -> Non
     _async_remove_old_entities(hass, entry)
 
     coordinator = GoveeBluetoothCoordinator(hass, entry)
+    await coordinator.async_load_effects()
     entry.runtime_data = coordinator
     entry.async_on_unload(coordinator.async_stop)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

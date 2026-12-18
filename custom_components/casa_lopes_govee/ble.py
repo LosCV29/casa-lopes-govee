@@ -3,8 +3,8 @@
 Govee lights keep advertising over Bluetooth when they fall off Wi-Fi, and they
 accept the same 20-byte commands the Govee app sends. This module sends those
 through Home Assistant's Bluetooth stack, so any adapter or proxy in range is
-used. Only power and brightness are implemented. This module is the protocol:
-frames, sealing and the handshake. session.py holds the open connection.
+used. This module is the protocol: frames, sealing and the handshake.
+session.py holds the open connection.
 
 Older models take the frames as they are. Newer ones ignore plain frames and
 want every frame sealed with a session key:
@@ -43,6 +43,19 @@ _BRIGHTNESS = 0x04
 _COLOR = 0x05
 _COLOR_WHOLE = 0x0D
 _COLOR_SEGMENTS = 0x15
+_SCENE = 0x04
+_DIY = 0x0A
+# What the Govee app sends after ``33 05 0a`` to play the pattern it uploaded.
+_DIY_SLOT = 0x0E
+# Effect data that fits a few 20-byte frames goes as ``a3`` frames; data that
+# holds a picture goes as two long writes that start ``a4``.
+_DATA_FRAMES = 0xA3
+_DATA_WRITES = 0xA4
+_DATA_TAKEN = 0x58
+_PNG = b"\x89PNG"
+# Effect data bytes in the first long write, and in both writes together.
+LONG_WRITE_DATA = 502
+MAX_EFFECT_DATA = 2 * LONG_WRITE_DATA
 _FIRMWARE = 0x06
 
 # The key every light uses for the two handshake frames.
@@ -127,6 +140,83 @@ def color_frame(
     raise ValueError(f"Unknown color layout: {layout}")
 
 
+def scene_frame(code: int) -> bytes:
+    """Frame that plays a scene, by its number in the Govee scene library."""
+    return frame(_COMMAND, _COLOR, _SCENE, code & 0xFF, code >> 8)
+
+
+DIY_FRAME = frame(_COMMAND, _COLOR, _DIY, _DIY_SLOT)
+
+
+def with_checksum(body: bytes) -> bytes:
+    """Return ``body`` followed by the XOR of all its bytes."""
+    checksum = 0
+    for value in body:
+        checksum ^= value
+    return body + bytes([checksum])
+
+
+def effect_data(library_data: bytes) -> bytes:
+    """Turn effect data from the Govee scene library into what the app sends.
+
+    The app sends the library's bytes with the first one replaced by ``58``.
+    In each picture's settings it also sends ``00 01`` where the library has
+    ``00 ff``; those are the two bytes after ``<2 bytes> 64`` that follow the
+    end of a picture.
+    """
+    if not library_data:
+        return b""
+    data = bytearray(library_data)
+    data[0] = _DATA_TAKEN
+    end_of_picture = b"IEND\xaeB`\x82"
+    at = data.find(end_of_picture)
+    while at != -1:
+        settings = at + len(end_of_picture)
+        if data[settings + 2 : settings + 5] == b"\x64\x00\xff":
+            data[settings + 4] = 0x01
+        at = data.find(end_of_picture, settings)
+    return bytes(data)
+
+
+def effect_writes(data: bytes) -> list[bytes]:
+    """Return the writes that hand effect data to a light, in order.
+
+    Short data goes in 20-byte frames: ``a3 00 01 <frames>`` and 15 bytes, then
+    ``a3 <n>`` and 17 bytes each, the last one numbered ``ff``. Data with a
+    picture in it goes in two long writes: ``a4 00 00 01 02 00`` and up to 502
+    bytes, then ``a4 ff ff`` and the rest. Every write ends in its checksum.
+    Taken from captures of the Govee app driving an H6840.
+    """
+    if not data:
+        return []
+    if _PNG in data:
+        if len(data) > MAX_EFFECT_DATA:
+            raise ValueError(f"Effect data of {len(data)} bytes is too long")
+        head = bytes([_DATA_WRITES, 0x00, 0x00, 0x01, 0x02, 0x00])
+        tail = bytes([_DATA_WRITES, 0xFF, 0xFF])
+        return [
+            with_checksum(head + data[:LONG_WRITE_DATA]),
+            with_checksum(tail + data[LONG_WRITE_DATA:]),
+        ]
+    if len(data) <= 15:
+        raise ValueError(f"Effect data of {len(data)} bytes is too short")
+    chunks = [data[:15]] + [data[at : at + 17] for at in range(15, len(data), 17)]
+    frames = [frame(_DATA_FRAMES, 0x00, 0x01, len(chunks), *chunks[0])]
+    for number, chunk in enumerate(chunks[1:-1], start=1):
+        frames.append(frame(_DATA_FRAMES, number, *chunk))
+    frames.append(frame(_DATA_FRAMES, 0xFF, *chunks[-1]))
+    return frames
+
+
+def data_taken(reply: bytes) -> bool:
+    """Return True for ``a3 58`` or ``a4 58``: the light has the effect data."""
+    return (
+        len(reply) == 20
+        and reply[0] in (_DATA_FRAMES, _DATA_WRITES)
+        and reply[1] == _DATA_TAKEN
+    )
+
+
 def acknowledged(reply: bytes) -> int | None:
     """Return the command a light acknowledges with ``33 <command>``, if any."""
     if len(reply) == 20 and reply[0] == _COMMAND:
@@ -167,14 +257,23 @@ def _rc4(key: bytes, data: bytes) -> bytes:
     return bytes(out)
 
 
+def _sealed(key: bytes, data: bytes, encrypt: bool) -> bytes:
+    """AES over every whole 16-byte block, RC4 over what is left at the end."""
+    whole = len(data) // 16 * 16
+    blocks = b"".join(
+        _aes(key, data[at : at + 16], encrypt) for at in range(0, whole, 16)
+    )
+    return blocks + _rc4(key, data[whole:])
+
+
 def seal(key: bytes, data: bytes) -> bytes:
-    """Encrypt a 20-byte frame for a light that wants sealed frames."""
-    return _aes(key, data[:16], True) + _rc4(key, data[16:])
+    """Encrypt a frame or a long write for a light that wants them sealed."""
+    return _sealed(key, data, True)
 
 
 def unseal(key: bytes, data: bytes) -> bytes:
-    """Decrypt a 20-byte frame from a light that sends sealed frames."""
-    return _aes(key, data[:16], False) + _rc4(key, data[16:])
+    """Decrypt a frame or a long write from a light that seals them."""
+    return _sealed(key, data, False)
 
 
 def session_key(reply: bytes) -> bytes | None:

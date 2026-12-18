@@ -24,6 +24,7 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 | 0.8.0 | Color and white temperature on the H7087 and H70B6. |
 | 0.8.1 | H6840 Christmas tree, over the sealed session, brightness only. |
 | 0.9.0 | H5055 six-probe meat thermometer, read from its Bluetooth broadcasts. Listen only: nothing is connected. |
+| 0.10.0 | H6840 Christmas tree: color, white temperature, and 109 effects (108 scenes from the Govee app and the "xmas" DIY pattern). |
 
 ## How it works
 
@@ -47,13 +48,13 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 
 ## Supported models
 
-| Model | Frames | Color |
-| --- | --- | --- |
-| H61E6 | plain | no |
-| H6840 | sealed session | no |
-| H706A | sealed session | no |
-| H7087 | sealed session | yes, segments layout |
-| H70B6 | sealed session | yes, whole layout |
+| Model | Frames | Color | Effects |
+| --- | --- | --- | --- |
+| H61E6 | plain | no | no |
+| H6840 | sealed session | yes, whole layout | yes |
+| H706A | sealed session | no | no |
+| H7087 | sealed session | yes, segments layout | no |
+| H70B6 | sealed session | yes, whole layout | no |
 
 ## Entities per light
 
@@ -99,6 +100,32 @@ lights. Frames are still the usual 20 bytes on the same two characteristics.
 Sealing: AES-128-ECB over bytes 0 to 15, RC4 over bytes 16 to 19, same key. The
 session key is new on every connection. The commands inside are the plain ones
 (`33 01 00/01` power, `33 04 <percent>` brightness, `aa 01` / `aa 04` queries).
+A write longer than 20 bytes is sealed the same way: AES over every whole
+16-byte block, RC4 over what is left at the end.
+
+## Effects (H6840)
+
+Worked out from two Bluetooth captures of the Govee app driving the tree. The
+effects of a model are in `scenes/<model>.json`: its scenes from the Govee
+app's scene library, and DIY patterns recorded from the app. Nothing is fetched
+at run time. They show as the light's effects in Home Assistant.
+
+A scene is its number in the library plus, for most scenes, effect data. The
+data is the library's, with the first byte replaced by `58`. Playing one:
+
+1. Hand over the data, if the scene has any.
+   - Data without a picture goes in 20-byte frames: `a3 00 01 <frames>` and 15
+     bytes, then `a3 <n>` and 17 bytes each, the last one numbered `ff`. The
+     light answers `a3 58`.
+   - Data with a picture (a PNG, one pixel per light) goes in two long writes
+     on the same characteristic: `a4 00 00 01 02 00` and up to 502 bytes, then
+     `a4 ff ff` and the rest, each ending in the XOR of its bytes. The light
+     answers `a4 58`. The link must carry 509 bytes in one write.
+2. Write `33 05 04 <number low> <number high>`. The light answers `33 05`.
+
+A DIY pattern is handed over the same way and played with `33 05 0a 0e`.
+"xmas" is the pattern as recorded, so it changes here only when it is recorded
+again after a change in the Govee app.
 
 ## Meat thermometer (H5055)
 
@@ -132,6 +159,7 @@ over the air.
     python tests/check_light_logic.py custom_components
     python tests/check_session.py custom_components
     python tests/check_thermometer.py custom_components
+    python tests/check_effects.py custom_components
 
 `check_light_logic.py` runs the light's fade logic and the other entities
 against real Home Assistant classes, and checks frames against a capture of the
@@ -139,13 +167,22 @@ Govee app. `check_session.py` runs the held session against a simulated light
 that speaks the real protocol: connect, handshake, confirmed commands, a
 command the light ignores, a dropped link, a silent light, out of range, stop.
 `check_thermometer.py` decodes real broadcasts captured from an H5055 and runs
-the probe sensors through plugged, unplugged and silent.
+the probe sensors through plugged, unplugged and silent. `check_effects.py`
+builds the writes for four scenes and the DIY pattern from the scenes file and
+compares them, sealed and plain, with what the Govee app wrote to an H6840.
 
 ## Known limits
 
-- **No scenes or effects**, and no color on the H61E6 and H706A: their frames
-  are not known. A call that carries a color still sets power and brightness
-  on those.
+- **Effects on the H6840 only**, and no color on the H61E6 and H706A: their
+  frames are not known. A call that carries a color still sets power and
+  brightness on those.
+- **Ten H6840 scenes are left out** (Let It Snow, Winter Twilight, Halloween,
+  UFO, Hamburger, Campfire, Carousel, Judy, Nick, Digital Ghosts). Their data
+  is over 1004 bytes and no capture shows how the app sends that much.
+- Of the 109 effects, six were compared with a capture. Scenes sent in more
+  than two 20-byte frames follow the same numbering but were not captured.
+- **Effects are not read back.** The effect shown is the last one started from
+  Home Assistant; one started in the Govee app does not show.
 - **Color is not read back.** A color command is checked by the light's
   acknowledgement, and the color shown is the last one sent from Home
   Assistant. A color set in the Govee app does not show.

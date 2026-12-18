@@ -6,6 +6,7 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
@@ -18,6 +19,7 @@ from .const import (
     TRANSITION_OFF,
     TRANSITION_ON,
 )
+from .effects import Effect, load_effects
 from .session import FIELD_BRIGHTNESS, FIELD_ON, GoveeLight, LightSession
 from .thermometer import THERMOMETER_PROBES, GoveeThermometer, ThermometerListener
 
@@ -59,6 +61,8 @@ class GoveeBluetoothCoordinator(DataUpdateCoordinator[None]):
             for address, sku in config_entry.data.get(CONF_THERMOMETERS, {}).items()
             if sku in THERMOMETER_PROBES
         ]
+        # Effects by model, then by name; read from files by async_load_effects.
+        self._effects: dict[str, dict[str, Effect]] = {}
         # Default transition seconds per light, set by the number entities.
         self._transition_defaults: dict[str, dict[str, float]] = {}
         # Brightness percent a light is set to when switched on (0 = leave it).
@@ -67,6 +71,17 @@ class GoveeBluetoothCoordinator(DataUpdateCoordinator[None]):
     @callback
     def _async_light_changed(self) -> None:
         self.async_update_listeners()
+
+    async def async_load_effects(self) -> None:
+        """Read the effects of every model in use. Call before entities exist."""
+        for sku in {light.sku for light in self.devices}:
+            self._effects[sku] = await self.hass.async_add_executor_job(
+                load_effects, sku
+            )
+
+    def effect_names(self, device: GoveeLight) -> list[str]:
+        """Return the names of the effects this light can play."""
+        return list(self._effects.get(device.sku, {}))
 
     def start(self) -> None:
         """Start every session. Each connects in the background."""
@@ -131,6 +146,13 @@ class GoveeBluetoothCoordinator(DataUpdateCoordinator[None]):
     ) -> None:
         """Set a color, or a white of ``kelvin`` that looks like ``rgb``."""
         await self._sessions[device.fingerprint].async_set_color(rgb, kelvin)
+
+    async def set_effect(self, device: GoveeLight, name: str) -> None:
+        """Play one of the light's effects, by name."""
+        effect = self._effects.get(device.sku, {}).get(name)
+        if effect is None:
+            raise HomeAssistantError(f"{device.name} has no effect named {name}")
+        await self._sessions[device.fingerprint].async_play_effect(effect)
 
     async def async_refresh_status(self, device: GoveeLight) -> None:
         """Ask one light for its state now."""

@@ -1,4 +1,4 @@
-"""Casa Lopes Govee light: power, brightness and stepped fades over Bluetooth."""
+"""Casa Lopes Govee light: power, brightness, color, effects and stepped fades."""
 
 import asyncio
 import logging
@@ -7,6 +7,7 @@ from typing import Any, override
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
     ATTR_RGB_COLOR,
     ATTR_TRANSITION,
     ColorMode,
@@ -73,17 +74,27 @@ class GoveeLight(
             if device.color_layout
             else {ColorMode.BRIGHTNESS}
         )
+        # Models with a scenes file can play effects.
+        if effects := coordinator.effect_names(device):
+            self._attr_effect_list = effects
+            self._attr_supported_features = (
+                LightEntityFeature.TRANSITION | LightEntityFeature.EFFECT
+            )
 
     @override
     async def async_added_to_hass(self) -> None:
-        """Take the color back from the last state; the light does not report it."""
+        """Take color and effect back from the last state; neither is reported."""
         await super().async_added_to_hass()
         device = self._device
-        if not device.color_layout or device.rgb or device.kelvin:
+        if device.rgb or device.kelvin or device.effect:
             return
         if (last := await self.async_get_last_state()) is None:
             return
-        if last.attributes.get("color_mode") == ColorMode.COLOR_TEMP:
+        if (effect := last.attributes.get(ATTR_EFFECT)) in (self.effect_list or []):
+            device.effect = effect
+        elif not device.color_layout:
+            return
+        elif last.attributes.get("color_mode") == ColorMode.COLOR_TEMP:
             device.kelvin = last.attributes.get(ATTR_COLOR_TEMP_KELVIN)
         elif rgb := last.attributes.get(ATTR_RGB_COLOR):
             device.rgb = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
@@ -107,6 +118,12 @@ class GoveeLight(
     def color_temp_kelvin(self) -> int | None:
         """Return the white temperature last set from here."""
         return self._device.kelvin
+
+    @property
+    @override
+    def effect(self) -> str | None:
+        """Return the effect last started from here."""
+        return self._device.effect
 
     @property
     @override
@@ -169,7 +186,9 @@ class GoveeLight(
         if not self.is_on or not kwargs:
             await self.coordinator.turn_on(self._device)
 
-        if ATTR_RGB_COLOR in kwargs:
+        if ATTR_EFFECT in kwargs:
+            await self.coordinator.set_effect(self._device, kwargs[ATTR_EFFECT])
+        elif ATTR_RGB_COLOR in kwargs:
             red, green, blue = kwargs[ATTR_RGB_COLOR]
             await self.coordinator.set_color(self._device, (red, green, blue))
         elif ATTR_COLOR_TEMP_KELVIN in kwargs:

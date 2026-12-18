@@ -57,6 +57,14 @@ class FakeCoordinator:
         self.defaults = {TRANSITION_ON: 0.0, TRANSITION_OFF: 0.0}
         self.turn_on_pct = 0
         self.pressed: list[str] = []
+        self.effects: list[str] = []
+
+    def effect_names(self, device):
+        return self.effects
+
+    async def set_effect(self, device, name):
+        self.calls.append(("effect", name))
+        device.effect, device.rgb, device.kelvin = name, None, None
 
     def turn_on_brightness(self, device):
         return self.turn_on_pct
@@ -96,6 +104,7 @@ class FakeCoordinator:
     async def set_color(self, device, rgb, kelvin=None):
         self.calls.append(("color", rgb, kelvin))
         device.rgb, device.kelvin = (None if kelvin else rgb), kelvin
+        device.effect = None
 
     async def set_brightness(self, device, brightness, *, confirm=True):
         self.calls.append(("brightness", brightness))
@@ -103,8 +112,9 @@ class FakeCoordinator:
         device.brightness = brightness
 
 
-def make_light() -> tuple[GoveeLight, FakeCoordinator, Light]:
+def make_light(effects: tuple[str, ...] = ()) -> tuple[GoveeLight, FakeCoordinator, Light]:
     coordinator, device = FakeCoordinator(), FakeDevice()
+    coordinator.effects = list(effects)
     light = GoveeLight(coordinator, device)
     light.hass = object()
     light.async_write_ha_state = lambda: None
@@ -341,6 +351,23 @@ async def main() -> None:
     assert strip.supported_color_modes == {ColorMode.BRIGHTNESS}
     assert strip.color_mode == ColorMode.BRIGHTNESS
     print("17-18 color frames and color calls pass")
+
+    # 19. Effects: listed only for a model that has them; a color ends one.
+    assert light.effect_list is None and light.effect is None
+    light, coordinator, device = make_light(("xmas", "Christmas"))
+    assert light.supported_features == (
+        LightEntityFeature.TRANSITION | LightEntityFeature.EFFECT
+    )
+    assert light.effect_list == ["xmas", "Christmas"] and light.effect is None
+    await light.async_turn_on(effect="xmas")
+    assert coordinator.calls == [("on",), ("effect", "xmas")], coordinator.calls
+    assert light.effect == "xmas" and light.rgb_color is None
+    await light.async_turn_on(rgb_color=(255, 0, 0))
+    assert coordinator.calls[-1] == ("color", (255, 0, 0), None)
+    assert light.effect is None and light.rgb_color == (255, 0, 0)
+    await light.async_turn_on(effect="Christmas", brightness=128)
+    assert coordinator.calls[-2:] == [("brightness", 50), ("effect", "Christmas")]
+    print("19 effects: listed, played, ended by a color")
 
     print("ALL LIGHT LOGIC CHECKS PASS")
 
