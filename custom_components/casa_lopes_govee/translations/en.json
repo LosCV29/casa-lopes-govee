@@ -26,6 +26,21 @@
       },
       "probe_temperature": {
         "name": "Probe {probe}"
+      },
+      "coldest_probe": {
+        "name": "Coldest probe"
+      },
+      "rate_of_rise": {
+        "name": "Rate of rise"
+      },
+      "ready_at": {
+        "name": "Estimated ready"
+      },
+      "cook_time": {
+        "name": "Cook time"
+      },
+      "cook_started": {
+        "name": "Cook started"
       }
     },
     "number": {
@@ -37,11 +52,30 @@
       },
       "turn_on_brightness": {
         "name": "Turn-on brightness"
+      },
+      "target_temperature": {
+        "name": "Target temperature"
       }
     },
     "button": {
       "refresh": {
         "name": "Refresh status"
+      },
+      "start_cook": {
+        "name": "Start cook"
+      },
+      "end_cook": {
+        "name": "End cook"
+      }
+    },
+    "binary_sensor": {
+      "cook_problem": {
+        "name": "Cook problem"
+      }
+    },
+    "switch": {
+      "probe_in_meat": {
+        "name": "Probe {probe} in meat"
       }
     }
   },

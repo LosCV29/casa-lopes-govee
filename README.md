@@ -25,6 +25,7 @@ It began as a copy of Home Assistant's built-in `govee_light_local` integration
 | 0.8.1 | H6840 Christmas tree, over the sealed session, brightness only. |
 | 0.9.0 | H5055 six-probe meat thermometer, read from its Bluetooth broadcasts. Listen only: nothing is connected. |
 | 0.10.0 | H6840 Christmas tree: color, white temperature, and 109 effects (108 scenes from the Govee app and the "xmas" DIY pattern). |
+| 0.11.0 | H5055 cook entities: target temperature, start and end cook, cook time, coldest probe, rate of rise, estimated ready time, a cook problem sensor, and an "in meat" switch per probe. |
 
 ## How it works
 
@@ -141,6 +142,18 @@ from the one the built-in decoder expects. The layout, and what was and was not
 confirmed on real hardware, is described at the top of `thermometer.py`. The
 alarm limits set in the Govee app are not decoded.
 
+For a cook it adds entities that live in Home Assistant, not in the thermometer
+(see `cook.py`):
+
+- **Target temperature** (number), 175 °F until changed.
+- **Probe N in meat** (switches). Off leaves a plugged-in probe out of the rest.
+- **Coldest probe**, **Rate of rise** and **Estimated ready**. The probes report
+  whole degrees Celsius, so the rate is a line fitted through the last 30
+  minutes, unknown for the first 15, and there is no ready time in a stall.
+- **Start cook**, **End cook**, **Cook time**, **Cook started**. A running cook
+  survives a restart.
+- **Cook problem**: on when a running cook loses the thermometer or a probe.
+
 Thermometers are listed in the config entry data under `thermometers`, as
 `{"<Bluetooth address>": "H5055"}`. Leave the built-in integration's entry for
 the same thermometer disabled or ignored.
@@ -159,6 +172,7 @@ over the air.
     python tests/check_light_logic.py custom_components
     python tests/check_session.py custom_components
     python tests/check_thermometer.py custom_components
+    python tests/check_cook.py custom_components
     python tests/check_effects.py custom_components
 
 `check_light_logic.py` runs the light's fade logic and the other entities

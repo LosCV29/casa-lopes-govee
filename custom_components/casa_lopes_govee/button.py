@@ -1,4 +1,7 @@
-"""Buttons for Casa Lopes Govee lights: refresh the status, identify the light."""
+"""Buttons for Casa Lopes Govee.
+
+Lights: refresh the status, identify the light. Thermometers: start and end a cook.
+"""
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -15,8 +18,9 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import GoveeBluetoothCoordinator, GoveeConfigEntry
-from .entity import govee_device_info
+from .entity import GoveeThermometerEntity, govee_device_info
 from .session import GoveeLight
+from .thermometer import ThermometerListener
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -55,6 +59,11 @@ async def async_setup_entry(
         for device in coordinator.devices
         for description in BUTTONS
     )
+    async_add_entities(
+        button(listener)
+        for listener in coordinator.thermometers
+        for button in (GoveeStartCook, GoveeEndCook)
+    )
 
 
 class GoveeButton(CoordinatorEntity[GoveeBluetoothCoordinator], ButtonEntity):
@@ -86,3 +95,35 @@ class GoveeButton(CoordinatorEntity[GoveeBluetoothCoordinator], ButtonEntity):
     async def async_press(self) -> None:
         """Run the action."""
         await self.entity_description.press_fn(self.coordinator, self._device)
+
+
+class GoveeStartCook(GoveeThermometerEntity, ButtonEntity):
+    """Starts the cook clock. Does nothing while a cook is running."""
+
+    _attr_translation_key = "start_cook"
+
+    def __init__(self, listener: ThermometerListener) -> None:
+        """Initialize the button."""
+        super().__init__(listener, "start_cook")
+
+    @override
+    async def async_press(self) -> None:
+        """Start the clock."""
+        self._listener.cook.start()
+        self._listener.async_tell()
+
+
+class GoveeEndCook(GoveeThermometerEntity, ButtonEntity):
+    """Ends the cook: clears the clock and stops watching for lost probes."""
+
+    _attr_translation_key = "end_cook"
+
+    def __init__(self, listener: ThermometerListener) -> None:
+        """Initialize the button."""
+        super().__init__(listener, "end_cook")
+
+    @override
+    async def async_press(self) -> None:
+        """Stop the clock."""
+        self._listener.cook.end()
+        self._listener.async_tell()

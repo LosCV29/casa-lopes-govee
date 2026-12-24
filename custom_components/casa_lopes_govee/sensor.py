@@ -1,30 +1,37 @@
 """Sensors for Casa Lopes Govee.
 
 Lights: connection, firmware, last seen. Thermometers: one temperature per
-probe, battery, last seen.
+probe, battery, last seen, and what a cook adds (see cook.py): coldest probe,
+rate of rise, ready time, cook time and start.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import override
+from typing import Any, override
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTemperature
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfTemperature,
+    UnitOfTime,
+)
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONNECTIONS
 from .coordinator import GoveeBluetoothCoordinator, GoveeConfigEntry
-from .entity import govee_device_info, thermometer_device_info
+from .entity import GoveeThermometerEntity, govee_device_info
 from .session import GoveeLight
-from .thermometer import GoveeThermometer, ThermometerListener
+from .thermometer import ThermometerListener
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -80,6 +87,11 @@ async def async_setup_entry(
                 ),
                 GoveeThermometerBattery(listener),
                 GoveeThermometerLastSeen(listener),
+                GoveeColdestProbe(listener),
+                GoveeRateOfRise(listener),
+                GoveeReadyAt(listener),
+                GoveeCookTime(listener),
+                GoveeCookStarted(listener),
             ]
         )
 
@@ -113,30 +125,7 @@ class GoveeDiagnosticSensor(
         return self.entity_description.value_fn(self.coordinator, self._device)
 
 
-class GoveeThermometerSensor(SensorEntity):
-    """A value a thermometer broadcasts; updated the moment it is heard."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
-
-    def __init__(self, listener: ThermometerListener, key: str) -> None:
-        """Initialize the sensor."""
-        self._listener = listener
-        self._thermometer: GoveeThermometer = listener.thermometer
-        self._attr_unique_id = f"{self._thermometer.address}_{key}"
-        self._attr_device_info = thermometer_device_info(self._thermometer)
-
-    @override
-    async def async_added_to_hass(self) -> None:
-        """Hear the thermometer's broadcasts."""
-        self.async_on_remove(self._listener.async_add_listener(self._async_changed))
-
-    @callback
-    def _async_changed(self) -> None:
-        self.async_write_ha_state()
-
-
-class GoveeProbeTemperature(GoveeThermometerSensor):
+class GoveeProbeTemperature(GoveeThermometerEntity, SensorEntity):
     """Temperature of one probe. Unavailable while its socket is empty."""
 
     _attr_device_class = SensorDeviceClass.TEMPERATURE
@@ -164,7 +153,7 @@ class GoveeProbeTemperature(GoveeThermometerSensor):
         return self._thermometer.temperature(self._probe)
 
 
-class GoveeThermometerBattery(GoveeThermometerSensor):
+class GoveeThermometerBattery(GoveeThermometerEntity, SensorEntity):
     """Battery level of the thermometer's base."""
 
     _attr_device_class = SensorDeviceClass.BATTERY
@@ -183,7 +172,7 @@ class GoveeThermometerBattery(GoveeThermometerSensor):
         return self._thermometer.battery
 
 
-class GoveeThermometerLastSeen(GoveeThermometerSensor):
+class GoveeThermometerLastSeen(GoveeThermometerEntity, SensorEntity):
     """When the thermometer was last heard, to the minute."""
 
     _attr_device_class = SensorDeviceClass.TIMESTAMP
@@ -199,3 +188,118 @@ class GoveeThermometerLastSeen(GoveeThermometerSensor):
     def native_value(self) -> datetime | None:
         """Return when the last broadcast was heard."""
         return self._thermometer.last_seen
+
+
+class GoveeColdestProbe(GoveeThermometerEntity, SensorEntity):
+    """Lowest temperature among the probes in the meat."""
+
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_suggested_display_precision = 0
+    _attr_translation_key = "coldest_probe"
+
+    def __init__(self, listener: ThermometerListener) -> None:
+        """Initialize the sensor."""
+        super().__init__(listener, "coldest_probe")
+
+    @property
+    @override
+    def available(self) -> bool:
+        """Return True while at least one probe counts."""
+        return self._listener.cook.coldest_temperature() is not None
+
+    @property
+    @override
+    def native_value(self) -> float | None:
+        """Return the lowest temperature in Celsius."""
+        return self._listener.cook.coldest_temperature()
+
+    @property
+    @override
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return which probe it is and which ones were compared."""
+        return {
+            "probe": self._listener.cook.coldest_probe(),
+            "probes_counted": self._listener.cook.probes_counted(),
+        }
+
+
+class GoveeRateOfRise(GoveeThermometerEntity, SensorEntity):
+    """How fast the coldest probe is rising. Unknown for the first 15 minutes."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "°F/h"
+    _attr_translation_key = "rate_of_rise"
+
+    def __init__(self, listener: ThermometerListener) -> None:
+        """Initialize the sensor."""
+        super().__init__(listener, "rate_of_rise")
+
+    @property
+    @override
+    def native_value(self) -> int | None:
+        """Return the rise in Fahrenheit per hour."""
+        return self._listener.cook.rate_f_per_hour()
+
+
+class GoveeReadyAt(GoveeThermometerEntity, SensorEntity):
+    """When the coldest probe should reach the target, roughly."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_translation_key = "ready_at"
+
+    def __init__(self, listener: ThermometerListener) -> None:
+        """Initialize the sensor."""
+        super().__init__(listener, "ready_at")
+
+    @property
+    @override
+    def native_value(self) -> datetime | None:
+        """Return the estimate, to five minutes."""
+        return self._listener.cook.ready_at()
+
+
+class GoveeCookTime(GoveeThermometerEntity, SensorEntity):
+    """How long the cook has been running."""
+
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
+    _attr_translation_key = "cook_time"
+
+    def __init__(self, listener: ThermometerListener) -> None:
+        """Initialize the sensor."""
+        super().__init__(listener, "cook_time")
+
+    @property
+    @override
+    def native_value(self) -> int | None:
+        """Return whole minutes since the start."""
+        return self._listener.cook.minutes()
+
+
+class GoveeCookStarted(GoveeThermometerEntity, RestoreSensor):
+    """When the cook started. Survives a restart, and the clock with it."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_translation_key = "cook_started"
+
+    def __init__(self, listener: ThermometerListener) -> None:
+        """Initialize the sensor."""
+        super().__init__(listener, "cook_started")
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Pick a running cook up again."""
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_sensor_data()) and isinstance(
+            last.native_value, datetime
+        ):
+            self._listener.cook.started = last.native_value
+            self._listener.async_tell()
+
+    @property
+    @override
+    def native_value(self) -> datetime | None:
+        """Return the start time; None when no cook is running."""
+        return self._listener.cook.started

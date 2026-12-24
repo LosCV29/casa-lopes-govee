@@ -32,8 +32,13 @@ import struct
 
 from homeassistant.components import bluetooth
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_time_interval,
+)
 from homeassistant.util import dt as dt_util
+
+from .cook import Cook
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +52,8 @@ NO_VALUE = 0xFFFF
 # With all probes in, each pair comes round about every 5 seconds. After this
 # long with no broadcast at all, the readings are no longer current.
 STALE_AFTER = timedelta(seconds=90)
+# The cook clock moves on even while nothing is heard.
+CLOCK_TICK = timedelta(seconds=60)
 
 _PROBES = struct.Struct(">HHHHHH")
 
@@ -115,10 +122,12 @@ class ThermometerListener:
     def __init__(self, hass: HomeAssistant, thermometer: GoveeThermometer) -> None:
         """Initialize; nothing is heard until ``start``."""
         self.thermometer = thermometer
+        self.cook = Cook(thermometer)
         self._hass = hass
         self._listeners: list[CALLBACK_TYPE] = []
         self._stop_listening: CALLBACK_TYPE | None = None
         self._cancel_stale: CALLBACK_TYPE | None = None
+        self._stop_clock: CALLBACK_TYPE | None = None
 
     @callback
     def async_add_listener(self, update: CALLBACK_TYPE) -> Callable[[], None]:
@@ -137,6 +146,9 @@ class ThermometerListener:
             ),
             bluetooth.BluetoothScanningMode.PASSIVE,
         )
+        self._stop_clock = async_track_time_interval(
+            self._hass, self._async_clock_tick, CLOCK_TICK
+        )
 
     @callback
     def stop(self) -> None:
@@ -147,6 +159,13 @@ class ThermometerListener:
         if self._cancel_stale is not None:
             self._cancel_stale()
             self._cancel_stale = None
+        if self._stop_clock is not None:
+            self._stop_clock()
+            self._stop_clock = None
+
+    @callback
+    def _async_clock_tick(self, _now: datetime) -> None:
+        self.async_tell()
 
     @callback
     def _async_heard(
@@ -173,12 +192,13 @@ class ThermometerListener:
         thermometer.temperatures.update(frame.temperatures)
         thermometer.last_seen = dt_util.utcnow().replace(second=0, microsecond=0)
         thermometer.current = True
+        self.cook.sample()
         if self._cancel_stale is not None:
             self._cancel_stale()
         self._cancel_stale = async_call_later(
             self._hass, STALE_AFTER, self._async_went_silent
         )
-        self._async_tell()
+        self.async_tell()
 
     @callback
     def _async_went_silent(self, _now: datetime) -> None:
@@ -190,9 +210,10 @@ class ThermometerListener:
             self.thermometer.sku,
             STALE_AFTER.total_seconds(),
         )
-        self._async_tell()
+        self.async_tell()
 
     @callback
-    def _async_tell(self) -> None:
+    def async_tell(self) -> None:
+        """Tell the entities that something changed."""
         for update in list(self._listeners):
             update()

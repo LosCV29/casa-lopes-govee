@@ -1,16 +1,25 @@
-"""Per-light settings kept in Home Assistant: transition times, turn-on brightness."""
+"""Settings kept in Home Assistant.
+
+Lights: transition times, turn-on brightness. Thermometers: target temperature.
+"""
 
 from typing import override
 
 from homeassistant.components.number import NumberDeviceClass, NumberMode, RestoreNumber
-from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTime
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfTemperature,
+    UnitOfTime,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import MAX_TRANSITION_SECONDS, TRANSITION_OFF, TRANSITION_ON
 from .coordinator import GoveeBluetoothCoordinator, GoveeConfigEntry
-from .entity import govee_device_info
+from .entity import GoveeThermometerEntity, govee_device_info
 from .session import GoveeLight as GoveeDevice
+from .thermometer import ThermometerListener
 
 # (direction, translation key)
 TRANSITION_NUMBERS: tuple[tuple[str, str], ...] = (
@@ -24,7 +33,7 @@ async def async_setup_entry(
     config_entry: GoveeConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up the transition time numbers."""
+    """Set up the lights' numbers and the thermometers' target."""
 
     coordinator = config_entry.runtime_data
     for device in coordinator.devices:
@@ -37,6 +46,9 @@ async def async_setup_entry(
                 GoveeTurnOnBrightnessNumber(coordinator, device),
             ]
         )
+    async_add_entities(
+        GoveeTargetTemperature(listener) for listener in coordinator.thermometers
+    )
 
 
 class GoveeTransitionTimeNumber(RestoreNumber):
@@ -139,3 +151,40 @@ class GoveeTurnOnBrightnessNumber(RestoreNumber):
         self._attr_native_value = value
         self._coordinator.set_turn_on_brightness(self._device, int(value))
         self.async_write_ha_state()
+
+
+class GoveeTargetTemperature(GoveeThermometerEntity, RestoreNumber):
+    """Temperature the coldest probe has to reach."""
+
+    _attr_translation_key = "target_temperature"
+    _attr_device_class = NumberDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.FAHRENHEIT
+    _attr_native_min_value = 100
+    _attr_native_max_value = 210
+    _attr_native_step = 1
+    _attr_mode = NumberMode.BOX
+
+    def __init__(self, listener: ThermometerListener) -> None:
+        """Initialize the number."""
+        super().__init__(listener, "target_temperature")
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Restore the stored target."""
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_number_data()) and (
+            last.native_value is not None
+        ):
+            await self.async_set_native_value(float(last.native_value))
+
+    @property
+    @override
+    def native_value(self) -> float:
+        """Return the target in Fahrenheit."""
+        return self._listener.cook.target_f
+
+    @override
+    async def async_set_native_value(self, value: float) -> None:
+        """Store a new target."""
+        self._listener.cook.target_f = value
+        self._listener.async_tell()
